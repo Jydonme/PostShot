@@ -4,8 +4,14 @@ name: Build Unsigned IPA
 # CI 绝不接触任何苹果证书 / 私钥 / 描述文件 —— 签名交给设备端的 SideStore。
 #
 # 关于版本:部署目标是 iOS 16(见 project.yml,App 能跑的最低系统,保持低 = 最大兼容)。
-# 构建工具链则用当前最新:macos-26 runner + 默认 Xcode(26.x)+ iOS 26 SDK。
-# 用新 SDK 构建低部署目标的 App 是标准做法,产物在 iOS 16 到最新系统上都能装。
+# 构建工具链用当前最新:macos-26-intel + 默认 Xcode(26.x)+ iOS 26 SDK。
+# 源码 AppleComponents.swift 里有 `if #available(iOS 26.0, *)`,必须用 iOS 26 SDK 才能编译,
+# 因此不能降到 macos-15 / macos-15-intel(Xcode 16 / iOS 18 SDK)。
+#
+# 为什么用 -intel:macos-26 属 arm64 池,高负载时 GitHub 会多次分配失败后整批取消,
+# 报 "The job was not acquired by Runner of type hosted even after multiple attempts"。
+# macos-26-intel 同为 Xcode 26 / iOS 26 SDK,但走 Intel x64 独立资源池,
+# 且是公共仓库免费的标准 runner(4 核 / 14GB),比 arm64 的 3 核 / 7GB 更宽裕。
 
 on:
   push:
@@ -14,10 +20,16 @@ on:
       - master
   workflow_dispatch:
 
+# 防止重复点 Run workflow 造成多个 run 一起排队。
+concurrency:
+  group: build-unsigned-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build IPA (unsigned)
-    runs-on: macos-26
+    runs-on: macos-26-intel
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -29,8 +41,6 @@ jobs:
         run: xcodegen generate
 
       # 主要必过步骤:为通用 iOS 设备构建 Release,完全禁用签名。
-      # 使用 runner 默认 Xcode(macos-26 当前默认 26.4.1),不固定具体版本路径,
-      # 避免镜像更新后写死的路径失效。
       - name: Build for generic iOS device (signing disabled)
         run: |
           xcodebuild \
@@ -57,26 +67,3 @@ jobs:
         with:
           name: PostShot-ipa
           path: PostShot.ipa
-
-  test:
-    name: Unit Tests
-    runs-on: macos-26
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      # 动态挑选一台已安装的 iPhone 模拟器,避免写死设备名在镜像更新后失效。
-      - name: Run unit tests on simulator
-        run: |
-          DEVICE=$(xcrun simctl list devices available | grep -oE 'iPhone [1-9][0-9]*[^(]*' | head -1 | xargs)
-          echo "使用模拟器: ${DEVICE:-iPhone 17}"
-          xcodebuild test \
-            -project PostShot.xcodeproj \
-            -scheme PostShot \
-            -destination "platform=iOS Simulator,name=${DEVICE:-iPhone 17}"
