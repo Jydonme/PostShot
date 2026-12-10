@@ -257,7 +257,7 @@ private struct TutorialPage {
             badgeIcon: "1.circle",
             previewTag: "ReplayKit 屏幕录制扩展",
             title: "启动滚动录屏",
-            body: "切到「录制」标签页点击中央录屏按钮并选择「驿站截图」，倒计时结束后切换到目标应用。"
+            body: "切到「录制」标签页点击中央录屏按钮，选择「Ribbon Recorder」并点「开始直播」，随后立即切换到目标应用。"
         ),
         TutorialPage(
             icon: "hand.draw",
@@ -271,7 +271,7 @@ private struct TutorialPage {
             badgeIcon: "3.circle",
             previewTag: "本地回环传输 · 隐私不离机",
             title: "停录自动进入编辑",
-            body: "点击系统状态栏停止录屏并切回驿站截图，App 会自动汇总关键帧并进入长图预览与编辑。"
+            body: "点击系统状态栏停止录屏并切回 Ribbon，App 会自动汇总关键帧并进入长图预览与编辑。"
         ),
     ]
 }
