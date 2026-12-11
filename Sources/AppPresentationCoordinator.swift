@@ -1,45 +1,64 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import SwiftUI
 
-/// 根级呈现路由。
+/// 根级呈现协调器（全 App 唯一的 fullScreenCover）。
 ///
-/// 之前「录屏结束回 App 点进编辑器没反应、必须切一次别的页面才生效」的根因是：
-/// TabView 上挂着 onboarding 的 fullScreenCover、录制 tab 内部又挂着 review 的
-/// fullScreenCover，而 `onBroadcastFinished` 还会同时改 selectedTab。多个呈现请求
-/// 与 tab 切换挤在同一帧时，挂在 tab 内容视图上的 cover 会被吞掉，但 @State 已经
-/// 置位，直到视图重建（切 tab 回来）才被"兑现"。
+/// 之前用 `fullScreenCover(item: $route)`：用户在拼接页点「返回」时，SwiftUI 会异步把
+/// item 绑定写回 nil；紧接着点「进入编辑器拼接」写入的新 route 会被这次写回覆盖，
+/// cover 不再呈现，界面就停在录制页的帧素材网格上——这正是「返回后再点只看到帧、
+/// 必须切一次别的页面才生效」的真正原因。自动打开那次是首次呈现、没有 dismiss 写回
+/// 竞态，所以它一直是正常的。
 ///
-/// 现在整个 App 只有 PostShotApp 的**一个** `fullScreenCover(item:)`，所有请求
-/// 只写本协调器；呈现层级由根视图直接管理，与 tab 切换、scenePhase、导航栈是否
-/// 就绪完全解耦。每次 present 都生成新的 UUID，保证是确定的一次呈现。
-struct AppPresentationRoute: Identifiable {
-    enum Kind {
+/// 现在改为 Bool 驱动 + `onDismiss` 回调里排队下一次呈现：dismiss 动画彻底结束后
+/// （在下一个 run loop）才把 isPresented 置回 true，与 SwiftUI 的写回完全错开。
+@MainActor
+final class AppPresentationCoordinator: ObservableObject {
+    enum CoverKind {
         case onboarding
         case review
     }
 
-    let id = UUID()
-    let kind: Kind
-    let token: Int
-}
+    /// fullScreenCover(isPresented:) 的绑定；用户关闭 cover 时 SwiftUI 会写回 false。
+    @Published var showCover = false
+    @Published private(set) var coverKind: CoverKind = .review
+    @Published private(set) var reviewToken = 0
 
-@MainActor
-final class AppPresentationCoordinator: ObservableObject {
-    // 必须可写：fullScreenCover(item:) 在用户下滑关闭时会把绑定置 nil。
-    @Published var route: AppPresentationRoute?
+    /// cover 仍在屏幕上时收到的呈现请求，等 dismiss 完成后兑现。
+    private var pending: (kind: CoverKind, token: Int)?
 
     func presentReview(token: Int) {
-        // 每次都是新 UUID，fullScreenCover(item:) 一定能观察到身份变化；
-        // 不做「先清空再赋值」，避免同一更新周期内 dismiss + present 互相抵消。
-        route = AppPresentationRoute(kind: .review, token: token)
+        if showCover {
+            pending = (.review, token)
+            return
+        }
+        present(.review, token: token)
     }
 
     func presentOnboardingIfNeeded() {
-        guard route == nil else { return }
-        route = AppPresentationRoute(kind: .onboarding, token: 0)
+        guard !showCover, pending == nil else { return }
+        present(.onboarding, token: 0)
     }
 
-    func dismiss() {
-        route = nil
+    /// 关闭引导页用；cover 的 dismiss 由 SwiftUI 触发 onDismiss。
+    func finishOnboarding() {
+        showCover = false
+    }
+
+    /// fullScreenCover 的 onDismiss：此时 dismiss 动画已结束、SwiftUI 写回已完成。
+    func didDismiss() {
+        let next = pending
+        pending = nil
+        showCover = false
+        guard let next else { return }
+        // 下一个 run loop 再呈现，彻底避开同一更新周期内的 dismiss/present 抵消。
+        Task { @MainActor [weak self] in
+            self?.present(next.kind, token: next.token)
+        }
+    }
+
+    private func present(_ kind: CoverKind, token: Int) {
+        coverKind = kind
+        reviewToken = token
+        showCover = true
     }
 }

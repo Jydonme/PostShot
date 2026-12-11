@@ -6,19 +6,17 @@ import UIKit
 
 /// 把截图合成进设备外壳。
 ///
-/// 架构参考 fastlane/frameit-frames、appshot-studio 的工业做法：
-/// **先有一张带透明「屏幕挖空区」的机壳位图，再把截图贴进挖空区下层，最后叠机壳**。
-/// 而不是早先「按机型固定屏幕高度、用 CG 逐笔重画整机」的做法 —— 后者假定输入是
-/// 单屏截图，遇到长截图只会显示最顶部一屏或把整图缩成细条，且全部在主线程同步完成。
+/// 架构参考 fastlane/frameit-frames、appshot-studio：先有带透明「屏幕挖空区」的机壳
+/// 位图，再把截图贴进挖空区下层，最后叠机壳；内置机壳与导入的 PNG 走同一条尺寸推导
+/// 路径，机壳中段按截图高度做纵向拉伸以保留长截图。
 ///
-/// 内置机壳与用户导入的机壳 PNG 走**同一条**尺寸推导路径：一切以机壳位图的
-/// screenRect 为准，机壳中段按截图高度做 9-slice 纵向拉伸。
-/// 本文件的 render/decode/makeCustomFrame 都是纯 CoreGraphics 函数，不接触 @MainActor，
-/// 由 ShellStudioViewModel 放到后台任务里调用，主线程只接收结果。
+/// 本文件全部是纯 CoreGraphics 函数，不接触 UIKit 的绘制 API（UIGraphicsImageRenderer /
+/// UIImage.draw / resizableImage 在后台任务里会触发 UIKit 内部状态与缓存，可能拖死主线程），
+/// 由 ShellStudioViewModel 放到后台任务调用，主线程只接收结果。
 enum DeviceShellRenderer {
 
     enum FitMode: String, CaseIterable, Identifiable {
-        /// 长截图完整保留，机壳中段纵向拉伸（9-slice），灵动岛与上下边框保持原样。
+        /// 长截图完整保留，机壳中段纵向拉伸，灵动岛与上下边框保持原样。
         case stretch
         /// 只取顶部一屏，使用标准比例机壳。
         case oneScreen
@@ -37,6 +35,7 @@ enum DeviceShellRenderer {
 
     /// 用户导入的机壳资源：位图 + 自动检测出的透明屏幕挖空区（位图坐标系，左上原点）。
     struct CustomDeviceFrame {
+        let id = UUID()
         let image: CGImage
         let screenRect: CGRect
     }
@@ -58,8 +57,6 @@ enum DeviceShellRenderer {
     }
 
     /// 后台：检测导入 PNG 的透明屏幕挖空区。
-    /// 做法与 appshot-studio 的 hole-mask 思路一致：从图像中心向外找 alpha≈0 的
-    /// 最大内接矩形（不与外部透明区连通），即屏幕区域。
     static func makeCustomFrame(from data: Data) -> CustomDeviceFrame? {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
@@ -108,48 +105,73 @@ enum DeviceShellRenderer {
         let screenRect = CGRect(x: padding + hole.minX * k,
                                 y: padding + hole.minY * k,
                                 width: imgW, height: targetScreenH)
-        // 机壳位图本身的屏幕圆角（缩放到目标坐标系）
         let sheetCorner = max(2, options.shell.family.cornerRatio * frameW - hole.minX * k * 0.75)
         let screenCorner = min(sheetCorner, min(screenRect.width, screenRect.height) * 0.25)
 
-        // 3) 白底 → 截图贴进挖空区下层 → 叠 9-slice 拉伸后的机壳位图
-        let topCap = hole.minY + hole.height * 0.075
-        let bottomCap = CGFloat(sheet.image.height) - hole.maxY + 2
-        let format = UIGraphicsImageRendererFormat()
-        format.opaque = true
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(size: canvas, format: format).image { context in
-            let cg = context.cgContext
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fill(CGRect(origin: .zero, size: canvas))
+        // 3) 纯 CG 画布（左上原点）→ 白底 → 截图 → 三段式拉伸机壳
+        guard let ctx = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        ctx.translateBy(x: 0, y: canvas.height)
+        ctx.scaleBy(x: 1, y: -1)
 
-            cg.saveGState()
-            cg.addPath(UIBezierPath(roundedRect: screenRect, cornerRadius: screenCorner).cgPath)
-            cg.clip()
-            if options.fitMode == .oneScreen {
-                cg.setFillColor(UIColor.black.cgColor)
-                cg.fill(screenRect)
-                let scale = max(screenRect.width / imgW, screenRect.height / imgH)
-                let w = imgW * scale, h = imgH * scale
-                UIImage(cgImage: screenshot).draw(
-                    in: CGRect(x: screenRect.midX - w / 2, y: screenRect.midY - h / 2,
-                               width: w, height: h)
-                )
-            } else {
-                // stretch：screenRect 已按截图高度推导，1:1 铺满，不裁不缩。
-                UIImage(cgImage: screenshot).draw(in: screenRect)
-            }
-            cg.restoreGState()
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(origin: .zero, size: canvas))
 
-            // capInsets 以「原始机壳位图像素」为单位（UIImage scale = 1），
-            // resizableImage 之后再 draw(in:) 拉伸到目标尺寸，不能乘缩放系数 k。
-            let capInsets = UIEdgeInsets(top: topCap, left: 0,
-                                         bottom: bottomCap, right: 0)
-            UIImage(cgImage: sheet.image)
-                .resizableImage(withCapInsets: capInsets, resizingMode: .stretch)
-                .draw(in: deviceRect)
+        ctx.saveGState()
+        ctx.addPath(CGPath(roundedRect: screenRect, cornerWidth: screenCorner,
+                           cornerHeight: screenCorner, transform: nil))
+        ctx.clip()
+        if options.fitMode == .oneScreen {
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            ctx.fill(screenRect)
+            let scale = max(screenRect.width / imgW, screenRect.height / imgH)
+            let w = imgW * scale, h = imgH * scale
+            ctx.draw(screenshot, in: CGRect(x: screenRect.midX - w / 2,
+                                            y: screenRect.midY - h / 2,
+                                            width: w, height: h))
+        } else {
+            // stretch：screenRect 已按截图高度推导，1:1 铺满，不裁不缩。
+            ctx.draw(screenshot, in: screenRect)
         }
-        return image.cgImage
+        ctx.restoreGState()
+
+        drawStretchedFrame(ctx, sheet: sheet, deviceRect: deviceRect, k: k,
+                           stretchAmount: stretchAmount, hole: hole)
+        return ctx.makeImage()
+    }
+
+    /// 机壳中段纵向拉伸，上下 cap 原样；全部用 CGImage.cropping + CGContext.draw，
+    /// 不依赖 UIImage.resizableImage（后者在后台线程会走 UIKit 图像缓存）。
+    private static func drawStretchedFrame(
+        _ ctx: CGContext, sheet: FrameSheet, deviceRect: CGRect,
+        k: CGFloat, stretchAmount: CGFloat, hole: CGRect
+    ) {
+        let sw = CGFloat(sheet.image.width), sh = CGFloat(sheet.image.height)
+        let topCap = min(sh * 0.45, hole.minY + hole.height * 0.075)
+        let bottomCap = min(sh * 0.45, sh - hole.maxY + 2)
+        let midH = max(1, sh - topCap - bottomCap)
+        let topH = topCap * k
+        let bottomH = bottomCap * k
+        let midTargetH = midH * k + stretchAmount
+
+        if topCap >= 1,
+           let top = sheet.image.cropping(to: CGRect(x: 0, y: 0, width: sw, height: topCap)) {
+            ctx.draw(top, in: CGRect(x: deviceRect.minX, y: deviceRect.minY,
+                                     width: deviceRect.width, height: topH))
+        }
+        if let mid = sheet.image.cropping(to: CGRect(x: 0, y: topCap, width: sw, height: midH)) {
+            ctx.draw(mid, in: CGRect(x: deviceRect.minX, y: deviceRect.minY + topH,
+                                     width: deviceRect.width, height: midTargetH))
+        }
+        if bottomCap >= 1,
+           let bottom = sheet.image.cropping(to: CGRect(x: 0, y: sh - bottomCap,
+                                                        width: sw, height: bottomCap)) {
+            ctx.draw(bottom, in: CGRect(x: deviceRect.minX, y: deviceRect.maxY - bottomH,
+                                        width: deviceRect.width, height: bottomH))
+        }
     }
 
     // MARK: - Frame sheet generation
@@ -184,14 +206,14 @@ enum DeviceShellRenderer {
                                   bitsPerComponent: 8, bytesPerRow: 0, space: cs,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        // 位图上下文默认原点左下；翻到左上，与 CGImage/UIKit 坐标系一致。
         ctx.translateBy(x: 0, y: frameH)
         ctx.scaleBy(x: 1, y: -1)
         ctx.clear(rect)
 
         // 机身渐变
         ctx.saveGState()
-        ctx.addPath(UIBezierPath(roundedRect: rect, cornerRadius: corner).cgPath)
+        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: corner,
+                           cornerHeight: corner, transform: nil))
         ctx.clip()
         let colors = [finish.frameTop.cgColor, finish.frameBottom.cgColor] as CFArray
         if let gradient = CGGradient(colorsSpace: cs, colors: colors, locations: [0, 1]) {
@@ -205,36 +227,37 @@ enum DeviceShellRenderer {
 
         // 屏幕黑边（挖空区外一圈）
         let bezelInset = side * 0.16
-        ctx.setFillColor(UIColor(white: 0.035, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: screenRect.insetBy(dx: -bezelInset, dy: -bezelInset),
-                                 cornerRadius: screenCorner + bezelInset * 0.6).cgPath)
+        ctx.setFillColor(CGColor(red: 0.035, green: 0.035, blue: 0.035, alpha: 1))
+        ctx.addPath(CGPath(roundedRect: screenRect.insetBy(dx: -bezelInset, dy: -bezelInset),
+                           cornerWidth: screenCorner + bezelInset * 0.6,
+                           cornerHeight: screenCorner + bezelInset * 0.6, transform: nil))
         ctx.fillPath()
 
         // 挖空：屏幕区设为全透明
         ctx.saveGState()
-        ctx.addPath(UIBezierPath(roundedRect: screenRect, cornerRadius: screenCorner).cgPath)
+        ctx.addPath(CGPath(roundedRect: screenRect, cornerWidth: screenCorner,
+                           cornerHeight: screenCorner, transform: nil))
         ctx.clip()
         ctx.clear(screenRect.insetBy(dx: -1, dy: -1))
         ctx.restoreGState()
 
         // 顶部特征（灵动岛 / 刘海）
+        let black = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
         switch family.topFeature {
         case .island:
             let w = screenW * 0.31, h = screenH * 0.026
-            ctx.setFillColor(UIColor.black.cgColor)
-            ctx.addPath(UIBezierPath(
-                roundedRect: CGRect(x: screenRect.midX - w / 2,
-                                    y: screenRect.minY + screenH * 0.011, width: w, height: h),
-                cornerRadius: h / 2).cgPath)
+            ctx.setFillColor(black)
+            let r = CGRect(x: screenRect.midX - w / 2,
+                           y: screenRect.minY + screenH * 0.011, width: w, height: h)
+            ctx.addPath(CGPath(roundedRect: r, cornerWidth: h / 2,
+                               cornerHeight: h / 2, transform: nil))
             ctx.fillPath()
         case .notch:
             let w = screenW * 0.46, h = screenH * 0.037
-            ctx.setFillColor(UIColor.black.cgColor)
-            ctx.addPath(UIBezierPath(
-                roundedRect: CGRect(x: screenRect.midX - w / 2, y: screenRect.minY,
-                                    width: w, height: h),
-                byRoundingCorners: [.bottomLeft, .bottomRight],
-                cornerRadii: CGSize(width: h * 0.4, height: h * 0.4)).cgPath)
+            ctx.setFillColor(black)
+            let r = CGRect(x: screenRect.midX - w / 2, y: screenRect.minY, width: w, height: h)
+            ctx.addPath(CGPath(roundedRect: r, cornerWidth: h * 0.4,
+                               cornerHeight: h * 0.4, transform: nil))
             ctx.fillPath()
         case .none:
             break
@@ -246,7 +269,7 @@ enum DeviceShellRenderer {
                 let r = CGRect(x: rect.midX - d / 2,
                                y: screenRect.maxY + (vertical - d) / 2, width: d, height: d)
                 ctx.setFillColor(finish.frameBottom.withAlphaComponent(0.9).cgColor)
-                ctx.addEllipse(in: r)
+                ctx.addPath(CGPath(ellipseIn: r, transform: nil))
                 ctx.fillPath()
             }
         }
@@ -264,10 +287,11 @@ enum DeviceShellRenderer {
         }
 
         let inset = max(1, side * 0.14)
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.26).cgColor)
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.26))
         ctx.setLineWidth(max(1, side * 0.07))
-        ctx.addPath(UIBezierPath(roundedRect: rect.insetBy(dx: inset, dy: inset),
-                                 cornerRadius: corner - inset * 0.5).cgPath)
+        ctx.addPath(CGPath(roundedRect: rect.insetBy(dx: inset, dy: inset),
+                           cornerWidth: max(0, corner - inset * 0.5),
+                           cornerHeight: max(0, corner - inset * 0.5), transform: nil))
         ctx.strokePath()
 
         guard let cgImage = ctx.makeImage() else { return nil }
@@ -277,7 +301,6 @@ enum DeviceShellRenderer {
     // MARK: - Hole detection
 
     /// 从中心向外扩展，找 alpha 接近 0 的最大内接矩形（屏幕挖空区）。
-    /// 只扫描缩略后的位图（≤2048px），开销可控且全程在后台。
     private static func detectScreenHole(in image: CGImage) -> CGRect? {
         let w = image.width, h = image.height
         guard w > 16, h > 16 else { return nil }
@@ -288,8 +311,6 @@ enum DeviceShellRenderer {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
         let pixels = data.assumingMemoryBound(to: UInt8.self)
         let bpr = ctx.bytesPerRow
-        // 位图存储第 0 行对应 CGContext 用户空间 y=0（图像底部）；检测结果最后统一翻到
-        // UIKit/CGImage 的左上原点坐标系，见下方 flippedY。
         func isClear(_ x: Int, _ y: Int) -> Bool {
             pixels[y * bpr + x * 4 + 3] < 12
         }
@@ -297,10 +318,8 @@ enum DeviceShellRenderer {
         guard isClear(cx, cy) else { return nil }
 
         var left = cx, right = cx, top = cy, bottom = cy
-        // 先横向扩展到不透明边界
         while left > 0, isClear(left - 1, cy) { left -= 1 }
         while right < w - 1, isClear(right + 1, cy) { right += 1 }
-        // 再纵向扩展，抽样检查整行在 [left,right] 内基本透明
         func rowClear(_ y: Int) -> Bool {
             let step = max(1, (right - left) / 64)
             var checked = 0, clear = 0
@@ -316,10 +335,8 @@ enum DeviceShellRenderer {
         while bottom < h - 1, rowClear(bottom + 1) { bottom += 1 }
         let width = right - left + 1
         let height = bottom - top + 1
-        // 挖空区应显著小于整图，否则说明是整张透明图，判定失败。
         guard CGFloat(width) < CGFloat(w) * 0.98,
               CGFloat(height) < CGFloat(h) * 0.98 else { return nil }
-        // 翻到 UIKit/CGImage 左上原点坐标系：合成时机壳位图是按这个坐标系绘制的。
         let flippedY = CGFloat(h) - CGFloat(bottom) - 1
         return CGRect(x: CGFloat(left), y: flippedY,
                       width: CGFloat(width), height: CGFloat(height))

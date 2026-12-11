@@ -78,6 +78,13 @@ struct ShellStudioView: View {
                         .allowsHitTesting(false)
                 }
             }
+            // 用 onChange 显式驱动，绝不在 @Published 的 didSet 里触发渲染：
+            // SwiftUI 会在 body 重算时向 Picker / Binding 回写同值，didSet 无条件触发，
+            // 与 render() 发布的 isRendering 形成主线程无限循环 → 选图后整页卡死。
+            .onChange(of: vm.pickerItem) { _ in vm.loadPickedItem() }
+            .onChange(of: vm.shell) { _ in vm.requestRender() }
+            .onChange(of: vm.finish) { _ in vm.requestRender() }
+            .onChange(of: vm.fitMode) { _ in vm.requestRender() }
         }
     }
 
@@ -281,7 +288,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v3：内置机壳为自绘位图（带透明屏幕挖空区），也可导入官方机壳 PNG；截图贴进挖空区后输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会把机壳中段纵向拉伸以保留整张长截图，「只取一屏」使用标准比例机壳。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v4：内置机壳为自绘位图（带透明屏幕挖空区），也可导入官方机壳 PNG；截图贴进挖空区后输出紧贴机身的纯白底图，不加装饰背景。「长图完整」纵向拉伸机壳中段以保留整张长截图，「只取一屏」使用标准比例机壳。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -388,18 +395,17 @@ private struct ShellFullscreenPreview: View {
 
 @MainActor
 final class ShellStudioViewModel: ObservableObject {
-    @Published var pickerItem: PhotosPickerItem? {
-        didSet { Task { await loadPickedItem() } }
-    }
+    // 全部 @Published 都不带 didSet 副作用；渲染由 View 的 onChange 显式驱动。
+    @Published var pickerItem: PhotosPickerItem?
     @Published private(set) var sourceImage: UIImage?
     @Published private(set) var renderedImage: UIImage?
     @Published private(set) var isLoading = false
     @Published private(set) var isRendering = false
     @Published private(set) var customFrame: DeviceShellRenderer.CustomDeviceFrame?
 
-    @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell { didSet { render() } }
-    @Published var finish: DeviceShellCatalog.ShellFinish = .graphite { didSet { render() } }
-    @Published var fitMode: DeviceShellRenderer.FitMode = .stretch { didSet { render() } }
+    @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell
+    @Published var finish: DeviceShellCatalog.ShellFinish = .graphite
+    @Published var fitMode: DeviceShellRenderer.FitMode = .stretch
 
     @Published var toastMessage: String?
     @Published var toastIsError = false
@@ -407,17 +413,34 @@ final class ShellStudioViewModel: ObservableObject {
     @Published var shareURL: URL?
 
     private var toastTask: Task<Void, Never>?
-    /// 每次 render 自增，用于丢弃过期的后台结果，避免参数快速切换时旧结果覆盖新结果。
+    /// 每次渲染自增，用于丢弃过期的后台结果。
     private var renderGeneration = 0
+    /// 参数指纹：同参数不重复合成，任何误触发都不会形成无限循环。
+    private var lastRenderKey: RenderKey?
 
-    private func loadPickedItem() async {
-        guard let item = pickerItem else {
-            // 注意：这里不能再调用 clearSelection()，它也会写 pickerItem = nil，
-            // 会再次触发 didSet → 无限递归创建 Task。
+    private struct RenderKey: Equatable {
+        let shellName: String
+        let finishTitle: String
+        let fitMode: String
+        let frameID: UUID?
+        let imageWidth: Int
+        let imageHeight: Int
+    }
+
+    func loadPickedItem() {
+        let item = pickerItem
+        Task { @MainActor [weak self] in
+            await self?.consumePickedItem(item)
+        }
+    }
+
+    private func consumePickedItem(_ item: PhotosPickerItem?) async {
+        guard let item else {
             sourceImage = nil
             renderedImage = nil
             isLoading = false
             isRendering = false
+            lastRenderKey = nil
             renderGeneration &+= 1
             return
         }
@@ -428,7 +451,7 @@ final class ShellStudioViewModel: ObservableObject {
                 showToast("无法读取所选图片", isError: true)
                 return
             }
-            // 关键：解码/下采样放到后台，不在主线程构造大图，避免选图后整个界面卡死。
+            // 解码/下采样放后台，不在主线程构造大图。
             let cg = await Task.detached(priority: .userInitiated) {
                 DeviceShellRenderer.decode(data: data)
             }.value
@@ -439,22 +462,28 @@ final class ShellStudioViewModel: ObservableObject {
             }
             sourceImage = UIImage(cgImage: cg)
             isLoading = false
-            render()
+            requestRender()
         } catch {
             isLoading = false
             showToast("读取图片失败：\(error.localizedDescription)", isError: true)
         }
     }
 
-    /// 后台合成：主线程只发任务、收结果，不再同步跑 UIGraphicsImageRenderer。
-    private func render() {
-        renderGeneration &+= 1
-        let generation = renderGeneration
+    /// 后台合成：主线程只发任务、收结果。同参数直接返回，杜绝重复渲染。
+    func requestRender() {
         guard let cg = sourceImage?.cgImage else {
             renderedImage = nil
             isRendering = false
+            lastRenderKey = nil
             return
         }
+        let key = RenderKey(shellName: shell.name, finishTitle: finish.title,
+                            fitMode: fitMode.rawValue, frameID: customFrame?.id,
+                            imageWidth: cg.width, imageHeight: cg.height)
+        guard key != lastRenderKey else { return }
+        lastRenderKey = key
+        renderGeneration &+= 1
+        let generation = renderGeneration
         isRendering = true
         let options = DeviceShellRenderer.Options(
             shell: shell, finish: finish, fitMode: fitMode, customFrame: customFrame
@@ -488,7 +517,7 @@ final class ShellStudioViewModel: ObservableObject {
                 }
                 self.customFrame = frame
                 self.showToast("已载入自定义机壳")
-                self.render()
+                self.requestRender()
             }
         }
     }
@@ -500,7 +529,7 @@ final class ShellStudioViewModel: ObservableObject {
     func clearCustomFrame() {
         customFrame = nil
         showToast("已恢复内置机壳")
-        render()
+        requestRender()
     }
 
     /// 清空当前所选图片与渲染结果；不必再挑一张别的图来顶掉旧的。
@@ -510,6 +539,7 @@ final class ShellStudioViewModel: ObservableObject {
         renderedImage = nil
         isLoading = false
         isRendering = false
+        lastRenderKey = nil
         renderGeneration &+= 1
         shareURL = nil
         isShowingShare = false

@@ -32,21 +32,23 @@ struct PostShotApp: App {
             .environmentObject(presentation)
             .onAppear(perform: appDidAppear)
             // 全 App 唯一的呈现锚点：TabView 内部不再挂任何 fullScreenCover。
-            .fullScreenCover(item: $presentation.route) { route in
-                rootCover(for: route)
+            // Bool 驱动 + onDismiss 排队，避免 dismiss 写回把下一次 present 抵消。
+            .fullScreenCover(isPresented: $presentation.showCover,
+                             onDismiss: { presentation.didDismiss() }) {
+                rootCover
             }
         }
     }
 
     @ViewBuilder
-    private func rootCover(for route: AppPresentationRoute) -> some View {
-        switch route.kind {
+    private var rootCover: some View {
+        switch presentation.coverKind {
         case .onboarding:
             OnboardingView { preferredTab in
                 if let preferredTab {
                     selectedTab = preferredTab
                 }
-                presentation.dismiss()
+                presentation.finishOnboarding()
             }
             .environmentObject(settings)
         case .review:

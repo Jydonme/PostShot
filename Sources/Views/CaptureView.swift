@@ -273,7 +273,7 @@ struct CaptureView: View {
         guard server.capturePhase == .finished,
               server.frameCount >= 2,
               server.recordingSessionToken != lastAutoOpenedToken,
-              presentation.route == nil else { return }
+              !presentation.showCover else { return }
         lastAutoOpenedToken = server.recordingSessionToken
         openReview()
     }
