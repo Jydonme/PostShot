@@ -61,8 +61,9 @@ struct ShellStudioView: View {
                           allowedContentTypes: [.png],
                           allowsMultipleSelection: false) { result in
                 switch result {
-                case .success(let url):
-                    vm.importCustomFrame(from: url)
+                case .success(let urls):
+                    // fileImporter 的 success 总是 [URL]，即使 allowsMultipleSelection: false。
+                    if let url = urls.first { vm.importCustomFrame(from: url) }
                 case .failure(let error):
                     vm.reportImportError(error)
                 }
