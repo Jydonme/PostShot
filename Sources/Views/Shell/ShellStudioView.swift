@@ -7,6 +7,7 @@ import UIKit
 struct ShellStudioView: View {
     @StateObject private var vm = ShellStudioViewModel()
     @State private var showDevicePicker = false
+    @State private var showFullscreenPreview = false
 
     var body: some View {
         NavigationStack {
@@ -23,7 +24,16 @@ struct ShellStudioView: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("截图加壳")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if vm.sourceImage != nil {
+                        Button {
+                            showFullscreenPreview = false
+                            vm.clearSelection()
+                        } label: {
+                            Image(systemName: "trash").foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("清除所选图片")
+                    }
                     PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
                         Image(systemName: "plus").foregroundStyle(.primary)
                     }
@@ -35,6 +45,11 @@ struct ShellStudioView: View {
             }
             .sheet(isPresented: $vm.isShowingShare) {
                 if let url = vm.shareURL { ShareSheet(items: [url]) }
+            }
+            .fullScreenCover(isPresented: $showFullscreenPreview) {
+                if let image = vm.renderedImage {
+                    ShellFullscreenPreview(image: image) { showFullscreenPreview = false }
+                }
             }
             .overlay(alignment: .top) {
                 if let message = vm.toastMessage {
@@ -61,6 +76,8 @@ struct ShellStudioView: View {
                     .resizable()
                     .scaledToFit()
                     .padding(14)
+                    .contentShape(Rectangle())
+                    .onTapGesture { showFullscreenPreview = true }
             } else {
                 AppleEmptyStateView(
                     systemImage: "iphone",
@@ -87,16 +104,41 @@ struct ShellStudioView: View {
                     .padding(12)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if vm.renderedImage != nil {
+                Button {
+                    showFullscreenPreview = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .accessibilityLabel("全屏预览")
+                .padding(10)
+            }
+        }
     }
 
     // MARK: - Controls
 
     private var controlsCard: some View {
         VStack(spacing: 18) {
-            PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
-                Label("重新选图", systemImage: "photo.on.rectangle.angled")
+            HStack(spacing: 10) {
+                PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
+                    Label("重新选图", systemImage: "photo.on.rectangle.angled")
+                }
+                .buttonStyle(AppleSecondaryButtonStyle())
+
+                Button {
+                    showFullscreenPreview = false
+                    vm.clearSelection()
+                } label: {
+                    Label("清除图片", systemImage: "trash")
+                }
+                .buttonStyle(AppleSecondaryButtonStyle())
             }
-            .buttonStyle(AppleSecondaryButtonStyle())
 
             VStack(alignment: .leading, spacing: 8) {
                 sectionLabel("设备外壳")
@@ -156,27 +198,6 @@ struct ShellStudioView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("背景")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(DeviceShellCatalog.ShellBackdrop.allCases) { backdrop in
-                            Button {
-                                vm.backdrop = backdrop
-                            } label: {
-                                Text(backdrop.title)
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12).padding(.vertical, 7)
-                                    .background(vm.backdrop == backdrop ? DesignTokens.ink : DesignTokens.inkSubtle, in: Capsule())
-                                    .foregroundStyle(vm.backdrop == backdrop ? DesignTokens.onInk : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
                 sectionLabel("内容适配")
                 Picker("内容适配", selection: $vm.fitMode) {
                     ForEach(DeviceShellRenderer.FitMode.allCases) { mode in
@@ -219,7 +240,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("外壳为程序化矢量绘制的示意外观，按机型所属的形态族（刘海 / 灵动岛 / Home 键 / iPad 全面屏）与屏幕比例生成，并非 Apple 官方设备渲染图。全部处理在本机完成。")
+            Text("外壳为程序化矢量绘制的示意外观，按机型所属的形态族（灵动岛 / 折叠宽屏 / 刘海 / Home 键 / iPad）与屏幕比例生成，并非 Apple 官方设备渲染图。输出为紧贴机身的纯白底 PNG，不加装饰背景；全部处理在本机完成。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -284,6 +305,44 @@ private struct DeviceShellPickerSheet: View {
     }
 }
 
+// MARK: - Fullscreen preview
+
+/// 全屏查看加壳结果：黑底 + 捏合/双击缩放，单击或点关闭按钮退出。
+private struct ShellFullscreenPreview: View {
+    let image: UIImage
+    let onClose: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+
+            ZoomableScrollView(zoomedScale: 3.0, onSingleTap: onClose) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            }
+            .ignoresSafeArea()
+
+            HStack {
+                GlassCircleButton(systemImage: "xmark", accessibilityLabel: "关闭") {
+                    onClose()
+                }
+                Spacer()
+                Text("单击关闭 · 双击放大")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
 // MARK: - View model
 
 @MainActor
@@ -298,7 +357,6 @@ final class ShellStudioViewModel: ObservableObject {
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell { didSet { render() } }
     @Published var finish: DeviceShellCatalog.ShellFinish = .graphite { didSet { render() } }
-    @Published var backdrop: DeviceShellCatalog.ShellBackdrop = .light { didSet { render() } }
     @Published var fitMode: DeviceShellRenderer.FitMode = .fill { didSet { render() } }
 
     @Published var toastMessage: String?
@@ -336,12 +394,23 @@ final class ShellStudioViewModel: ObservableObject {
         }
         isRendering = true
         let options = DeviceShellRenderer.Options(
-            shell: shell, finish: finish, backdrop: backdrop, fitMode: fitMode
+            shell: shell, finish: finish, fitMode: fitMode
         )
         let result = DeviceShellRenderer.render(screenshot: cg, options: options)
         renderedImage = result.map(UIImage.init(cgImage:))
         isRendering = false
         if result == nil { showToast("外壳生成失败，请换一张图片重试", isError: true) }
+    }
+
+    /// 清空当前所选图片与渲染结果；不必再挑一张别的图来顶掉旧的。
+    func clearSelection() {
+        pickerItem = nil
+        sourceImage = nil
+        renderedImage = nil
+        isLoading = false
+        isRendering = false
+        shareURL = nil
+        isShowingShare = false
     }
 
     func saveToPhotos() async {

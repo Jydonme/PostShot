@@ -7,6 +7,7 @@ import UIKit
 /// 型号名用于选择对应形态族与屏幕宽高比，边框/圆角/刘海/侧键按族参数化绘制。
 enum DeviceShellFamily: String, CaseIterable, Identifiable {
     case islandPhone
+    case foldablePhone
     case notchPhone
     case homeButtonPhone
     case modernPad
@@ -17,6 +18,7 @@ enum DeviceShellFamily: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .islandPhone:     return "iPhone · 灵动岛"
+        case .foldablePhone:   return "iPhone Duo · 折叠宽屏"
         case .notchPhone:      return "iPhone · 刘海全面屏"
         case .homeButtonPhone: return "iPhone · Home 键"
         case .modernPad:       return "iPad · 全面屏"
@@ -28,6 +30,7 @@ enum DeviceShellFamily: String, CaseIterable, Identifiable {
     var sideBezelRatio: CGFloat {
         switch self {
         case .islandPhone, .notchPhone: return 0.032
+        case .foldablePhone:            return 0.036
         case .homeButtonPhone:          return 0.045
         case .modernPad:                return 0.028
         case .homeButtonPad:            return 0.052
@@ -38,6 +41,7 @@ enum DeviceShellFamily: String, CaseIterable, Identifiable {
     var verticalBezelRatio: CGFloat {
         switch self {
         case .islandPhone, .notchPhone: return 0.032
+        case .foldablePhone:            return 0.036
         case .modernPad:                return 0.028
         default:                        return 0
         }
@@ -55,6 +59,7 @@ enum DeviceShellFamily: String, CaseIterable, Identifiable {
     var cornerRatio: CGFloat {
         switch self {
         case .islandPhone, .notchPhone: return 0.155
+        case .foldablePhone:            return 0.09
         case .homeButtonPhone:          return 0.105
         case .modernPad:                return 0.045
         case .homeButtonPad:            return 0.035
@@ -66,8 +71,8 @@ enum DeviceShellFamily: String, CaseIterable, Identifiable {
     enum TopFeature { case none, notch, island }
     var topFeature: TopFeature {
         switch self {
-        case .islandPhone: return .island
-        case .notchPhone:  return .notch
+        case .islandPhone, .foldablePhone: return .island
+        case .notchPhone:                  return .notch
         default:           return .none
         }
     }
@@ -116,6 +121,13 @@ enum DeviceShellCatalog {
             ("iPhone 16 Pro", 402, 874), ("iPhone 16 Pro Max", 440, 956),
             ("iPhone 17", 402, 874), ("iPhone 17 Pro", 402, 874),
             ("iPhone 17 Pro Max", 440, 956), ("iPhone Air", 402, 874),
+            // 18 系列沿用同代近似比例，仅决定屏幕宽高比，不声称硬件规格。
+            ("iPhone 18", 402, 874), ("iPhone 18 Pro", 402, 874),
+            ("iPhone 18 Pro Max", 440, 956), ("iPhone 18 Air", 402, 874),
+        ]),
+        group(.foldablePhone, [
+            // 折叠内屏示意比例（偏宽），按「示意外观」绘制，不代表硬件规格。
+            ("iPhone Duo", 840, 1080), ("iPhone Duo Pro", 880, 1140),
         ]),
         group(.notchPhone, [
             ("iPhone X", 375, 812), ("iPhone XS", 375, 812),
@@ -204,39 +216,7 @@ enum DeviceShellCatalog {
         }
     }
 
-    /// 输出背景（不透明，避免保存到相册后出现黑底）。
-    enum ShellBackdrop: String, CaseIterable, Identifiable {
-        case light, softGray, dark, blueGradient, warmGradient
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .light:        return "浅白"
-            case .softGray:     return "浅灰"
-            case .dark:         return "深色"
-            case .blueGradient: return "蓝调"
-            case .warmGradient: return "暖调"
-            }
-        }
-
-        var colors: [UIColor] {
-            switch self {
-            case .light:
-                return [UIColor(white: 0.975, alpha: 1), UIColor(white: 0.94, alpha: 1)]
-            case .softGray:
-                return [UIColor(white: 0.90, alpha: 1), UIColor(white: 0.82, alpha: 1)]
-            case .dark:
-                return [UIColor(white: 0.09, alpha: 1), UIColor(white: 0.16, alpha: 1)]
-            case .blueGradient:
-                return [UIColor(red: 0.86, green: 0.91, blue: 0.98, alpha: 1),
-                        UIColor(red: 0.62, green: 0.75, blue: 0.94, alpha: 1)]
-            case .warmGradient:
-                return [UIColor(red: 0.99, green: 0.94, blue: 0.88, alpha: 1),
-                        UIColor(red: 0.96, green: 0.80, blue: 0.70, alpha: 1)]
-            }
-        }
-
-        var isDark: Bool { self == .dark }
-    }
+    /// 输出固定为「紧贴机身的纯白不透明底」：加壳只加设备外壳，不提供渐变/深色等装饰背景，
+    /// 也不加投影与大幅留白（借鉴 frames-cli / frameit 的纯机壳输出思路）。
+    /// 不透明可避免保存到相册后出现黑底。
 }

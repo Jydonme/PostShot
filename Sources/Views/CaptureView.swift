@@ -14,10 +14,11 @@ struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    // Path-based navigation (而不是 navigationDestination(isPresented:)): 布尔量为 true 时若
-    // 导航栈尚未就绪，push 会丢失且之后不再变化就无法重试 —— 表现为「必须切一次 App 或切 tab
-    // 才进得去编辑器」。NavigationPath 每次 append 都是一次确定性的 push。
-    @State private var reviewPath = NavigationPath()
+    // 用 fullScreenCover(item:) 独立呈现编辑器，而不是 TabView 内嵌 NavigationStack 的 push：
+    // 录屏结束从后台切回时导航栈可能尚未就绪，push 会丢失但状态已置位，此后不再变化就无法重试，
+    // 表现为「点了只看到帧素材，切一次别的 tab 再回来才进编辑器」。cover 由 SwiftUI 直接管理
+    // 呈现层级，与导航栈是否就绪无关。
+    @State private var reviewSession: ReviewSession?
     @State private var showSettings = false
     @State private var showPolicySheet = false
     @State private var previewIndex: Int?
@@ -27,7 +28,7 @@ struct CaptureView: View {
     private let columns = [GridItem(.adaptive(minimum: 84), spacing: 10)]
 
     var body: some View {
-        NavigationStack(path: $reviewPath) {
+        NavigationStack {
             studioScrollContent
                 .background(Color(.systemGroupedBackground).ignoresSafeArea())
                 .navigationTitle("录制")
@@ -39,12 +40,6 @@ struct CaptureView: View {
                         }
                         .accessibilityLabel("设置")
                     }
-                }
-                .navigationDestination(for: ReviewRoute.self) { _ in
-                    CaptureReviewView(
-                        store: server.frameStore,
-                        onCleanupRecordingCache: { server.reset() }
-                    ).environmentObject(settings)
                 }
                 .sheet(isPresented: $showSettings) {
                     SettingsView().environmentObject(settings)
@@ -59,6 +54,15 @@ struct CaptureView: View {
                         frameStore: server.frameStore
                     )
                 }
+        }
+        .fullScreenCover(item: $reviewSession) { _ in
+            NavigationStack {
+                CaptureReviewView(
+                    store: server.frameStore,
+                    onCleanupRecordingCache: { server.reset() }
+                )
+                .environmentObject(settings)
+            }
         }
         .onChange(of: server.capturePhase) { _ in updatePulseState() }
         .onChange(of: reduceMotion) { _ in updatePulseState() }
@@ -268,11 +272,14 @@ struct CaptureView: View {
     }
 
     private func openReview() {
-        // 关闭可能仍挂在上面的帧预览 sheet，否则它会遮住 push 进来的编辑器。
+        // 先关掉可能仍挂着的帧预览 sheet，下一帧再呈现 cover，避免两个呈现同时切换被吞掉。
         previewIndex = nil
-        // 每次点击都强制走一次 append，避免与自动打开/残留路径状态发生幂等冲突。
-        reviewPath = NavigationPath()
-        reviewPath.append(ReviewRoute(token: server.recordingSessionToken))
+        let token = server.recordingSessionToken
+        DispatchQueue.main.async {
+            guard self.server.frameCount >= 2 else { return }
+            // 每次都换成新的 item（UUID 不同），保证是一次确定的呈现，不受残留状态影响。
+            self.reviewSession = ReviewSession(token: token)
+        }
     }
 
     private func maybeAutoOpenReview() {
@@ -280,14 +287,15 @@ struct CaptureView: View {
               server.frameCount >= 2,
               server.recordingSessionToken != lastAutoOpenedToken,
               scenePhase == .active,
-              reviewPath.isEmpty else { return }
+              reviewSession == nil else { return }
         lastAutoOpenedToken = server.recordingSessionToken
         openReview()
     }
 }
 
-/// Value-type route for the post-capture review push.
-private struct ReviewRoute: Hashable {
+/// 编辑器呈现用的会话标识：每次新建 UUID，确保 fullScreenCover(item:) 一定观察到变化。
+private struct ReviewSession: Identifiable, Hashable {
+    let id = UUID()
     let token: Int
 }
 

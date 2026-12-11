@@ -18,7 +18,6 @@ enum DeviceShellRenderer {
     struct Options {
         var shell: DeviceShell
         var finish: DeviceShellCatalog.ShellFinish
-        var backdrop: DeviceShellCatalog.ShellBackdrop
         var fitMode: FitMode
     }
 
@@ -37,7 +36,8 @@ enum DeviceShellRenderer {
             : screenW * family.verticalBezelRatio
         let deviceW = screenW + side * 2
         let deviceH = screenH + vertical * 2
-        let padding = max(deviceW, deviceH) * 0.085
+        // 紧贴机身：只留极窄白边，不再为装饰背景预留大幅留白。
+        let padding = max(deviceW, deviceH) * 0.012
         let canvas = CGSize(width: deviceW + padding * 2, height: deviceH + padding * 2)
         guard canvas.width > 0, canvas.height > 0,
               canvas.width < 16000, canvas.height < 16000 else { return nil }
@@ -53,18 +53,7 @@ enum DeviceShellRenderer {
         format.scale = 1
         let image = UIGraphicsImageRenderer(size: canvas, format: format).image { context in
             let cg = context.cgContext
-            drawBackdrop(cg, canvas: canvas, backdrop: options.backdrop)
-
-            // 接触投影
-            cg.saveGState()
-            cg.setShadow(offset: CGSize(width: 0, height: deviceH * 0.018),
-                         blur: deviceW * 0.055,
-                         color: UIColor.black.withAlphaComponent(options.backdrop.isDark ? 0.55 : 0.28).cgColor)
-            UIColor.black.setFill()
-            cg.addPath(UIBezierPath(roundedRect: deviceRect, cornerRadius: deviceCorner).cgPath)
-            cg.fillPath()
-            cg.restoreGState()
-
+            drawPlainBackdrop(cg, canvas: canvas)
             drawFrame(cg, rect: deviceRect, corner: deviceCorner, finish: options.finish)
             drawScreenBezel(cg, rect: screenRect, corner: screenCorner, inset: side * 0.16)
             drawScreenshot(cg, screenshot: screenshot, in: screenRect,
@@ -83,23 +72,10 @@ enum DeviceShellRenderer {
 
     // MARK: - Drawing steps
 
-    private static func drawBackdrop(
-        _ cg: CGContext, canvas: CGSize, backdrop: DeviceShellCatalog.ShellBackdrop
-    ) {
-        let rect = CGRect(origin: .zero, size: canvas)
-        let colors = backdrop.colors
-        let cfColors = colors.map(\.cgColor) as CFArray
-        if colors.count > 1,
-           let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                    colors: cfColors, locations: [0, 1]) {
-            cg.drawLinearGradient(gradient,
-                                  start: CGPoint(x: 0, y: 0),
-                                  end: CGPoint(x: canvas.width * 0.35, y: canvas.height),
-                                  options: [])
-        } else {
-            cg.setFillColor(colors[0].cgColor)
-            cg.fill(rect)
-        }
+    /// 纯白不透明底：加壳只输出机身，不加渐变/深色背景，也不加接触投影。
+    private static func drawPlainBackdrop(_ cg: CGContext, canvas: CGSize) {
+        UIColor.white.setFill()
+        cg.fill(CGRect(origin: .zero, size: canvas))
     }
 
     private static func drawFrame(
@@ -202,7 +178,8 @@ enum DeviceShellRenderer {
         _ cg: CGContext, family: DeviceShellFamily, device: CGRect, screen: CGRect,
         side: CGFloat, finish: DeviceShellCatalog.ShellFinish
     ) {
-        guard family == .islandPhone || family == .notchPhone || family == .modernPad else { return }
+        guard family == .islandPhone || family == .foldablePhone
+                || family == .notchPhone || family == .modernPad else { return }
         let w = max(1.5, side * 0.34)
         finish.rail.setFill()
         // 左侧：静音开关 + 两段音量键

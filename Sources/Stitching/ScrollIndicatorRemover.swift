@@ -232,10 +232,17 @@ enum ScrollIndicatorRemover {
 
     // MARK: - Stage 2: Clean Any Remaining Sandwiched Capsules (Tail & Overlapping Bars)
 
+    /// Stage 2 参数：针对「主体已擦掉、只剩一小段或上下两端淡色残端」的情况放宽分段，
+    /// 但仍要求胶囊列在整段中占多数行数，避免把右对齐内容/聊天气泡误判成滚动条。
+    private static let pillThreshold: Float = 8.0
+    private static let minRunLength = 6
+    private static let maxLumaJump: Float = 16.0
+    private static let allowedGapRows = 2
+
     private static func cleanRemainingCapsules(
         canvas: UnsafeMutablePointer<UInt8>, stride: Int, zone: Zone, bodyRange: Range<Int>
     ) {
-        guard bodyRange.count >= 10 else { return }
+        guard bodyRange.count >= 8 else { return }
         var stats = [FlankStats](repeating: FlankStats(), count: bodyRange.upperBound)
         for y in bodyRange {
             stats[y] = measureFlanks(canvas: canvas, stride: stride, y: y, zone: zone)
@@ -243,19 +250,40 @@ enum ScrollIndicatorRemover {
 
         var y = bodyRange.lowerBound
         while y < bodyRange.upperBound {
-            guard stats[y].valid, stats[y].pillPeak >= 10.0 else { y += 1; continue }
+            guard stats[y].valid, stats[y].pillPeak >= pillThreshold else { y += 1; continue }
             var end = y + 1
-            while end < bodyRange.upperBound,
-                  stats[end].valid, stats[end].pillPeak >= 10.0,
-                  abs(stats[end].meanLuma - stats[end - 1].meanLuma) <= 8.0 {
-                end += 1
+            var gaps = 0
+            var lastLuma = stats[y].meanLuma
+            while end < bodyRange.upperBound {
+                let st = stats[end]
+                if st.valid, st.pillPeak >= pillThreshold,
+                   abs(st.meanLuma - lastLuma) <= maxLumaJump {
+                    gaps = 0
+                    lastLuma = st.meanLuma
+                    end += 1
+                    continue
+                }
+                // 渐变背景或内容遮挡会让胶囊短暂中断；容许最多 2 行，把前后连成同一段。
+                if gaps < allowedGapRows, end + 1 < bodyRange.upperBound {
+                    gaps += 1
+                    end += 1
+                    continue
+                }
+                break
+            }
+            // 尾部若只剩无胶囊的 gap 行，回退掉，避免把空白段计入 run。
+            while end > y + 1,
+                  !(stats[end - 1].valid && stats[end - 1].pillPeak >= pillThreshold) {
+                end -= 1
             }
             let run = y..<end
-            if run.count >= 10,
-               hasConsistentCapsuleColumn(canvas: canvas, stride: stride, run: run, stats: stats, zone: zone) {
-                fillCapsuleRun(canvas: canvas, stride: stride, run: run, stats: stats, zone: zone)
+            if run.count >= minRunLength,
+               let column = detectCapsuleColumn(canvas: canvas, stride: stride, run: run,
+                                                stats: stats, zone: zone) {
+                fillCapsuleRun(canvas: canvas, stride: stride, run: run, stats: stats,
+                               zone: zone, column: column, bodyRange: bodyRange)
             }
-            y = end
+            y = max(end, y + 1)
         }
     }
 
@@ -285,13 +313,15 @@ enum ScrollIndicatorRemover {
         return FlankStats(valid: true, meanR: mR, meanG: mG, meanB: mB, meanLuma: mLuma, pillPeak: peak)
     }
 
-    private static func hasConsistentCapsuleColumn(
+    /// 找到整段里最稳定的胶囊列（而非只返回 Bool），端点补齐时只在这一列附近动手，
+    /// 这样即便背景有轻微渐变也不会误伤右侧内容。
+    private static func detectCapsuleColumn(
         canvas: UnsafeMutablePointer<UInt8>, stride: Int,
         run: Range<Int>, stats: [FlankStats], zone: Zone
-    ) -> Bool {
+    ) -> Int? {
         let trim = run.count >= 14 ? 2 : 0
         let core = (run.lowerBound + trim)..<(run.upperBound - trim)
-        let needed = max(1, Int((Float(core.count) * 0.75).rounded(.up)))
+        let needed = max(1, Int((Float(core.count) * 0.70).rounded(.up)))
         for x in zone.trackStartX..<zone.outerStartX {
             var hits = 0
             for y in core {
@@ -301,15 +331,17 @@ enum ScrollIndicatorRemover {
                     hits += 1
                 }
             }
-            if hits >= needed { return true }
+            if hits >= needed { return x }
         }
-        return false
+        return nil
     }
 
     private static func fillCapsuleRun(
         canvas: UnsafeMutablePointer<UInt8>, stride: Int,
-        run: Range<Int>, stats: [FlankStats], zone: Zone
+        run: Range<Int>, stats: [FlankStats], zone: Zone,
+        column: Int, bodyRange: Range<Int>
     ) {
+        // 主体：逐行用该行左右参考列的均值回填胶囊像素。
         for y in run {
             let st = stats[y]
             let rByte = UInt8(clamping: Int(st.meanR.rounded()))
@@ -319,6 +351,40 @@ enum ScrollIndicatorRemover {
             for x in zone.trackStartX..<zone.outerStartX {
                 let p = rowBase + x * 4
                 if pixelDiff(canvas[p], canvas[p + 1], canvas[p + 2], st.meanR, st.meanG, st.meanB, st.meanLuma) >= 8.0 {
+                    canvas[p] = rByte
+                    canvas[p + 1] = gByte
+                    canvas[p + 2] = bByte
+                    canvas[p + 3] = 255
+                }
+            }
+        }
+
+        // 端点补齐：胶囊圆角/抗锯齿常留下 1–2 行淡色残端，只在命中列附近以更低阈值清理。
+        let cols = max(zone.trackStartX, column - 1)..<min(zone.outerStartX, column + 2)
+        guard !cols.isEmpty else { return }
+        let head = max(bodyRange.lowerBound, run.lowerBound - 2)..<run.lowerBound
+        let tail = run.upperBound..<min(bodyRange.upperBound, run.upperBound + 2)
+        fillEdgeRows(head, canvas: canvas, stride: stride, cols: cols, stats: stats,
+                     reference: stats[run.lowerBound], threshold: 5.0)
+        fillEdgeRows(tail, canvas: canvas, stride: stride, cols: cols, stats: stats,
+                     reference: stats[run.upperBound - 1], threshold: 5.0)
+    }
+
+    private static func fillEdgeRows(
+        _ rows: Range<Int>, canvas: UnsafeMutablePointer<UInt8>, stride: Int,
+        cols: Range<Int>, stats: [FlankStats], reference: FlankStats, threshold: Float
+    ) {
+        guard !rows.isEmpty else { return }
+        for y in rows {
+            let measured = stats[y]
+            let st = measured.valid ? measured : reference
+            let rByte = UInt8(clamping: Int(st.meanR.rounded()))
+            let gByte = UInt8(clamping: Int(st.meanG.rounded()))
+            let bByte = UInt8(clamping: Int(st.meanB.rounded()))
+            let rowBase = y * stride
+            for x in cols {
+                let p = rowBase + x * 4
+                if pixelDiff(canvas[p], canvas[p + 1], canvas[p + 2], st.meanR, st.meanG, st.meanB, st.meanLuma) >= threshold {
                     canvas[p] = rByte
                     canvas[p + 1] = gByte
                     canvas[p + 2] = bByte
