@@ -143,6 +143,23 @@ final class FrameBridgeServer: ObservableObject {
         }
     }
 
+    /// Frame-driven gate check. `UIApplication.applicationState` is the single source of truth
+    /// (lifecycle notifications can arrive out of order around ReplayKit's startup, and a
+    /// `Task.sleep` timer is unreliable once the host app is backgrounded), so every incoming
+    /// frame re-asserts the real foreground state and advances the countdown.
+    private func refreshGateOnFrameArrival() {
+        let now = ProcessInfo.processInfo.systemUptime
+        // Only `.active` counts as being in PostShot. `.inactive` (Control Center, the broadcast
+        // picker) must not be mistaken for leaving the app, and `.background` means the target
+        // app is now on screen.
+        let authoritativeForeground = UIApplication.shared.applicationState == .active
+        if let scheduled = gateBox.setHostForeground(authoritativeForeground, at: now) {
+            scheduleReadyTimer(until: scheduled)
+        } else {
+            syncStatusFromGate()
+        }
+    }
+
     private func scheduleReadyTimer(until readyAt: TimeInterval?) {
         readyTimerTask?.cancel()
         readyTimerTask = nil
@@ -165,6 +182,9 @@ final class FrameBridgeServer: ObservableObject {
     }
 
     private func setPhase(_ phase: CapturePhase) {
+        // Frame-driven sync runs on every incoming frame; only publish when the value actually
+        // changes so SwiftUI does not re-render the whole studio at the broadcast frame rate.
+        guard capturePhase != phase else { return }
         capturePhase = phase
         switch phase {
         case .ready: status = "准备就绪"
@@ -175,6 +195,10 @@ final class FrameBridgeServer: ObservableObject {
         case .finished: status = "录制已完成"
         case .error(let msg): status = msg
         }
+    }
+
+    private func setLastControl(_ text: String) {
+        if lastControl != text { lastControl = text }
     }
 
     private func syncStatusFromGate() {
@@ -191,18 +215,20 @@ final class FrameBridgeServer: ObservableObject {
             break
         case .waitingForAppSwitch:
             setPhase(.waitingForSwitch)
-            lastControl = "等待切出本软件"
+            setLastControl("等待切出本软件")
         case .countingDown(let readyAt):
             let secs = max(1, Int(ceil(readyAt - now)))
             setPhase(.countingDown(seconds: secs))
-            lastControl = "倒计时 \(secs)s"
-            if readyTimerTask == nil { scheduleReadyTimer(until: readyAt) }
+            setLastControl("倒计时 \(secs)s")
+            // NOTE: do NOT call scheduleReadyTimer from here. It calls syncStatusFromGate(),
+            // which would re-enter this branch and recurse indefinitely. Timer scheduling is
+            // owned exclusively by .started / handleForegroundChange / frame arrivals.
         case .recording:
             setPhase(.recording)
-            lastControl = "录制进行中"
+            setLastControl("录制进行中")
         case .pausedInHostForeground:
             setPhase(.pausedInForeground)
-            lastControl = "前台自动暂停采帧"
+            setLastControl("前台自动暂停采帧")
         }
     }
 
@@ -234,6 +260,11 @@ final class FrameBridgeServer: ObservableObject {
             adoptSession(sessionID)
             onBroadcastStarted?()
             scheduleReadyTimer(until: readyAt)
+        case .frameArrived:
+            // Every broadcast frame doubles as a heartbeat: re-read the authoritative
+            // application state so a late app switch (or a lifecycle notification that
+            // arrived before "started") can still open the gate and fire the readiness cue.
+            refreshGateOnFrameArrival()
         case .frameStored(let sessionID, let index, let thumbnail):
             guard sessionID >= activeSessionID else { return }
             adoptSession(sessionID)
@@ -266,6 +297,7 @@ private final class Transport: @unchecked Sendable {
         case state(String)
         case error(diagnostic: String, message: String)
         case connected
+        case frameArrived
         case started(sessionID: UInt64, readyAt: TimeInterval?)
         case frameStored(sessionID: UInt64, index: Int, thumbnail: UIImage)
         case control(String)
@@ -365,6 +397,7 @@ private final class Transport: @unchecked Sendable {
     private func route(_ msg: FrameProtocol.Message, store: CaptureFrameStore, gateBox: CaptureStartGateBox, onEvent: @escaping @Sendable (Event) -> Void) {
         switch msg.type {
         case .frame:
+            onEvent(.frameArrived)
             let now = ProcessInfo.processInfo.systemUptime
             if let accepted = gateBox.receiveFrame(msg.payload, at: now) {
                 for payload in accepted.payloads {

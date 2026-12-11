@@ -14,7 +14,10 @@ struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var showReview = false
+    // Path-based navigation (而不是 navigationDestination(isPresented:)): 布尔量为 true 时若
+    // 导航栈尚未就绪，push 会丢失且之后不再变化就无法重试 —— 表现为「必须切一次 App 或切 tab
+    // 才进得去编辑器」。NavigationPath 每次 append 都是一次确定性的 push。
+    @State private var reviewPath = NavigationPath()
     @State private var showSettings = false
     @State private var showPolicySheet = false
     @State private var previewIndex: Int?
@@ -24,7 +27,7 @@ struct CaptureView: View {
     private let columns = [GridItem(.adaptive(minimum: 84), spacing: 10)]
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $reviewPath) {
             studioScrollContent
                 .background(Color(.systemGroupedBackground).ignoresSafeArea())
                 .navigationTitle("录制")
@@ -37,7 +40,7 @@ struct CaptureView: View {
                         .accessibilityLabel("设置")
                     }
                 }
-                .navigationDestination(isPresented: $showReview) {
+                .navigationDestination(for: ReviewRoute.self) { _ in
                     CaptureReviewView(
                         store: server.frameStore,
                         onCleanupRecordingCache: { server.reset() }
@@ -220,7 +223,7 @@ struct CaptureView: View {
 
     private var stitchButton: some View {
         Button {
-            showReview = true
+            openReview()
         } label: {
             Label("进入编辑器拼接 (\(server.frameCount) 帧)", systemImage: "arrow.down.to.line.compact")
         }
@@ -264,15 +267,28 @@ struct CaptureView: View {
         pulseActive = server.capturePhase == .recording && !reduceMotion
     }
 
+    private func openReview() {
+        // 关闭可能仍挂在上面的帧预览 sheet，否则它会遮住 push 进来的编辑器。
+        previewIndex = nil
+        // 每次点击都强制走一次 append，避免与自动打开/残留路径状态发生幂等冲突。
+        reviewPath = NavigationPath()
+        reviewPath.append(ReviewRoute(token: server.recordingSessionToken))
+    }
+
     private func maybeAutoOpenReview() {
         guard server.capturePhase == .finished,
               server.frameCount >= 2,
               server.recordingSessionToken != lastAutoOpenedToken,
               scenePhase == .active,
-              !showReview else { return }
+              reviewPath.isEmpty else { return }
         lastAutoOpenedToken = server.recordingSessionToken
-        showReview = true
+        openReview()
     }
+}
+
+/// Value-type route for the post-capture review push.
+private struct ReviewRoute: Hashable {
+    let token: Int
 }
 
 private struct PreviewItem: Identifiable {

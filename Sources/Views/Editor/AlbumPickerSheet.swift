@@ -12,7 +12,7 @@ struct AlbumPickerSheet: View {
     @State private var authStatus: PHAuthorizationStatus = .notDetermined
     @State private var customAlbumName: String = ""
 
-    private static let recommendedAlbumName = "Ribbon"
+    private static let recommendedAlbumName = "PostShot"
 
     var body: some View {
         NavigationStack {
@@ -41,7 +41,7 @@ struct AlbumPickerSheet: View {
     private var presetSection: some View {
         Section("预设") {
             albumRow(title: "所有照片（系统默认）", value: "")
-            albumRow(title: "Ribbon（推荐相册）", value: Self.recommendedAlbumName)
+            albumRow(title: "PostShot（推荐相册）", value: Self.recommendedAlbumName)
         }
     }
 

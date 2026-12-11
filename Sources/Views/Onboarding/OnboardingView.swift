@@ -47,7 +47,7 @@ struct OnboardingView: View {
             OnboardingIllustrationView()
 
             VStack(spacing: 8) {
-                Text("Ribbon")
+                Text("PostShot")
                     .font(.largeTitle.weight(.bold))
                     .foregroundStyle(.primary)
 

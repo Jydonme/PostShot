@@ -9,7 +9,8 @@ struct PostShotApp: App {
     @StateObject private var bridgeServer = FrameBridgeServer()
     @StateObject private var keepAlive    = AudioKeepAlive()
     @StateObject private var settings     = AppSettings()
-    @State private var selectedTab = 0
+    // 录制是主入口：启动后默认停在「录制」页（tag 1），而不是「拼图」页。
+    @State private var selectedTab = 1
     @State private var showOnboarding = false
 
     var body: some Scene {
@@ -21,6 +22,9 @@ struct PostShotApp: App {
                 CaptureView(server: bridgeServer)
                     .tabItem { Label("录制", systemImage: "record.circle") }
                     .tag(1)
+                ShellStudioView()
+                    .tabItem { Label("加壳", systemImage: "iphone") }
+                    .tag(2)
             }
             .tint(DesignTokens.ink)
             .environmentObject(settings)
