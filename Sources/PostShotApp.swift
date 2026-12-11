@@ -15,51 +15,65 @@ struct PostShotApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView(selection: $selectedTab) {
-                ContentView(selectedTab: $selectedTab)
-                    .tabItem { Label("拼图", systemImage: "photo.on.rectangle.angled") }
-                    .tag(0)
-                CaptureView(server: bridgeServer)
-                    .tabItem { Label("录制", systemImage: "record.circle") }
-                    .tag(1)
-                ShellStudioView()
-                    .tabItem { Label("加壳", systemImage: "iphone") }
-                    .tag(2)
+            ZStack {
+                TabView(selection: $selectedTab) {
+                    ContentView(selectedTab: $selectedTab)
+                        .tabItem { Label("拼图", systemImage: "photo.on.rectangle.angled") }
+                        .tag(0)
+                    CaptureView(server: bridgeServer)
+                        .tabItem { Label("录制", systemImage: "record.circle") }
+                        .tag(1)
+                    ShellStudioView()
+                        .tabItem { Label("加壳", systemImage: "iphone") }
+                        .tag(2)
+                }
+                .tint(DesignTokens.ink)
+                .environmentObject(settings)
+                .environmentObject(bridgeServer)
+                .environmentObject(presentation)
+                .onAppear(perform: appDidAppear)
+
+                // 根级覆盖层：不再有 fullScreenCover，也就没有 SwiftUI 的 dismiss 写回。
+                // 显示与否只由协调器的 Bool 决定，关闭时直接置 false。
+                if presentation.isShowingReview {
+                    reviewOverlay
+                        .ignoresSafeArea()
+                        .transition(.move(edge: .bottom))
+                        .zIndex(1)
+                }
+                if presentation.isShowingOnboarding {
+                    onboardingOverlay
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                        .zIndex(2)
+                }
             }
-            .tint(DesignTokens.ink)
-            .environmentObject(settings)
-            .environmentObject(bridgeServer)
-            .environmentObject(presentation)
-            .onAppear(perform: appDidAppear)
-            // 全 App 唯一的呈现锚点：TabView 内部不再挂任何 fullScreenCover。
-            // Bool 驱动 + onDismiss 排队，避免 dismiss 写回把下一次 present 抵消。
-            .fullScreenCover(isPresented: $presentation.showCover,
-                             onDismiss: { presentation.didDismiss() }) {
-                rootCover
-            }
+            .animation(.easeInOut(duration: 0.22), value: presentation.isShowingReview)
+            .animation(.easeInOut(duration: 0.22), value: presentation.isShowingOnboarding)
         }
     }
 
     @ViewBuilder
-    private var rootCover: some View {
-        switch presentation.coverKind {
-        case .onboarding:
-            OnboardingView { preferredTab in
-                if let preferredTab {
-                    selectedTab = preferredTab
-                }
-                presentation.finishOnboarding()
-            }
+    private var reviewOverlay: some View {
+        NavigationStack {
+            CaptureReviewView(
+                store: bridgeServer.frameStore,
+                onClose: { presentation.dismissReview() },
+                onCleanupRecordingCache: { bridgeServer.reset() }
+            )
             .environmentObject(settings)
-        case .review:
-            NavigationStack {
-                CaptureReviewView(
-                    store: bridgeServer.frameStore,
-                    onCleanupRecordingCache: { bridgeServer.reset() }
-                )
-                .environmentObject(settings)
-            }
         }
+    }
+
+    @ViewBuilder
+    private var onboardingOverlay: some View {
+        OnboardingView { preferredTab in
+            if let preferredTab {
+                selectedTab = preferredTab
+            }
+            presentation.finishOnboarding()
+        }
+        .environmentObject(settings)
     }
 
     private func appDidAppear() {

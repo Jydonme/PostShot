@@ -15,9 +15,9 @@ struct CaptureView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    // 编辑器呈现统一交给根级 AppPresentationCoordinator（App 唯一的 fullScreenCover）。
-    // 挂在 tab 内容视图上的 cover 会在 tab 切换 / 后台返回时被吞掉，是「必须切一次页面」
-    // 症状的根因；这里只写协调器状态，不再自己管呈现层级。
+    // 编辑器呈现统一交给根级 AppPresentationCoordinator 的 ZStack 覆盖层。
+    // 不再使用 fullScreenCover：SwiftUI 对 dismiss 的绑定写回时序不可控，
+    // 会让「返回后再点进入编辑器拼接」变成时有时无。这里只写协调器状态。
     @State private var showSettings = false
     @State private var showPolicySheet = false
     @State private var previewIndex: Int?
@@ -262,8 +262,9 @@ struct CaptureView: View {
     }
 
     private func openReview() {
-        // 关掉可能仍挂着的帧预览 sheet，然后直接写根级路由。
-        // 不再用 DispatchQueue.main.async 延迟：延迟正是呈现请求被 tab 切换吞掉的窗口。
+        // 关掉可能仍挂着的帧预览 sheet，然后直接写根级状态。
+        // 不用 DispatchQueue.main.async / Task 延迟：根级 ZStack 覆盖层没有
+        // SwiftUI 的 dismiss 写回，任何时刻写入都会立即生效。
         previewIndex = nil
         guard server.frameCount >= 2 else { return }
         presentation.presentReview(token: server.recordingSessionToken)
@@ -273,7 +274,8 @@ struct CaptureView: View {
         guard server.capturePhase == .finished,
               server.frameCount >= 2,
               server.recordingSessionToken != lastAutoOpenedToken,
-              !presentation.showCover else { return }
+              !presentation.isShowingReview,
+              !presentation.isShowingOnboarding else { return }
         lastAutoOpenedToken = server.recordingSessionToken
         openReview()
     }

@@ -83,7 +83,6 @@ struct ShellStudioView: View {
             // 与 render() 发布的 isRendering 形成主线程无限循环 → 选图后整页卡死。
             .onChange(of: vm.pickerItem) { _ in vm.loadPickedItem() }
             .onChange(of: vm.shell) { _ in vm.requestRender() }
-            .onChange(of: vm.finish) { _ in vm.requestRender() }
             .onChange(of: vm.fitMode) { _ in vm.requestRender() }
         }
     }
@@ -106,7 +105,7 @@ struct ShellStudioView: View {
                 AppleEmptyStateView(
                     systemImage: "iphone",
                     title: "选择一张截图",
-                    subtitle: "从相册挑选图片，再挑选设备外壳，即可生成带壳截图。"
+                    subtitle: "从相册挑一张截图，选好机型，直接套上真实机壳。"
                 )
             }
         }
@@ -170,8 +169,7 @@ struct ShellStudioView: View {
                     showDevicePicker = true
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: vm.shell.family == .modernPad || vm.shell.family == .homeButtonPad
-                              ? "ipad" : "iphone")
+                        Image(systemName: vm.shell.family.symbolName)
                             .font(.title3)
                             .foregroundStyle(.primary)
                             .frame(width: 38, height: 38)
@@ -191,41 +189,11 @@ struct ShellStudioView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("机身颜色")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(DeviceShellCatalog.ShellFinish.allCases) { finish in
-                            Button {
-                                vm.finish = finish
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Circle()
-                                        .fill(Color(finish.swatch))
-                                        .frame(width: 34, height: 34)
-                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-                                        .overlay {
-                                            if vm.finish == finish {
-                                                Image(systemName: "checkmark")
-                                                    .font(.caption.bold())
-                                                    .foregroundStyle(.white)
-                                                    .shadow(radius: 1)
-                                            }
-                                        }
-                                    Text(finish.title).font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
                 sectionLabel("机壳资源")
                 HStack(spacing: 10) {
-                    Label(vm.customFrame == nil ? "内置自绘机壳" : "已导入机壳 PNG",
-                          systemImage: vm.customFrame == nil ? "square.dashed" : "checkmark.seal")
+                    Label(vm.customFrame == nil
+                          ? "内置 \(DeviceShellCatalog.all.count) 款真实机壳" : "已导入自定义机壳 PNG",
+                          systemImage: vm.customFrame == nil ? "checkmark.seal" : "square.dashed")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -239,7 +207,7 @@ struct ShellStudioView: View {
                         .font(.caption.weight(.medium))
                         .buttonStyle(.plain)
                 }
-                Text("导入带透明屏幕挖空区的机壳 PNG，会自动识别屏幕区域（可从 Apple Design Resources 获取官方机壳后自行导入）。")
+                Text("机壳 PNG 已随 App 内置，选机型即用，无需自行准备素材。也可导入带透明屏幕挖空区的自定义机壳。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -288,7 +256,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v4：内置机壳为自绘位图（带透明屏幕挖空区），也可导入官方机壳 PNG；截图贴进挖空区后输出紧贴机身的纯白底图，不加装饰背景。「长图完整」纵向拉伸机壳中段以保留整张长截图，「只取一屏」使用标准比例机壳。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v5：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会像 Enlay 的长截图模式那样让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -404,7 +372,6 @@ final class ShellStudioViewModel: ObservableObject {
     @Published private(set) var customFrame: DeviceShellRenderer.CustomDeviceFrame?
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell
-    @Published var finish: DeviceShellCatalog.ShellFinish = .graphite
     @Published var fitMode: DeviceShellRenderer.FitMode = .stretch
 
     @Published var toastMessage: String?
@@ -419,8 +386,7 @@ final class ShellStudioViewModel: ObservableObject {
     private var lastRenderKey: RenderKey?
 
     private struct RenderKey: Equatable {
-        let shellName: String
-        let finishTitle: String
+        let resourceName: String
         let fitMode: String
         let frameID: UUID?
         let imageWidth: Int
@@ -477,7 +443,7 @@ final class ShellStudioViewModel: ObservableObject {
             lastRenderKey = nil
             return
         }
-        let key = RenderKey(shellName: shell.name, finishTitle: finish.title,
+        let key = RenderKey(resourceName: shell.resourceName,
                             fitMode: fitMode.rawValue, frameID: customFrame?.id,
                             imageWidth: cg.width, imageHeight: cg.height)
         guard key != lastRenderKey else { return }
@@ -486,7 +452,7 @@ final class ShellStudioViewModel: ObservableObject {
         let generation = renderGeneration
         isRendering = true
         let options = DeviceShellRenderer.Options(
-            shell: shell, finish: finish, fitMode: fitMode, customFrame: customFrame
+            shell: shell, fitMode: fitMode, customFrame: customFrame
         )
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = DeviceShellRenderer.render(screenshot: cg, options: options)
