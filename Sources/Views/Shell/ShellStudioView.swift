@@ -411,7 +411,13 @@ final class ShellStudioViewModel: ObservableObject {
 
     private func loadPickedItem() async {
         guard let item = pickerItem else {
-            clearSelection()
+            // 注意：这里不能再调用 clearSelection()，它也会写 pickerItem = nil，
+            // 会再次触发 didSet → 无限递归创建 Task。
+            sourceImage = nil
+            renderedImage = nil
+            isLoading = false
+            isRendering = false
+            renderGeneration &+= 1
             return
         }
         isLoading = true
