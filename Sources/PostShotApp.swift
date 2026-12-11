@@ -9,9 +9,9 @@ struct PostShotApp: App {
     @StateObject private var bridgeServer = FrameBridgeServer()
     @StateObject private var keepAlive    = AudioKeepAlive()
     @StateObject private var settings     = AppSettings()
+    @StateObject private var presentation = AppPresentationCoordinator()
     // 录制是主入口：启动后默认停在「录制」页（tag 1），而不是「拼图」页。
     @State private var selectedTab = 1
-    @State private var showOnboarding = false
 
     var body: some Scene {
         WindowGroup {
@@ -29,13 +29,32 @@ struct PostShotApp: App {
             .tint(DesignTokens.ink)
             .environmentObject(settings)
             .environmentObject(bridgeServer)
+            .environmentObject(presentation)
             .onAppear(perform: appDidAppear)
-            .fullScreenCover(isPresented: $showOnboarding) {
-                OnboardingView { preferredTab in
-                    if let preferredTab {
-                        selectedTab = preferredTab
-                    }
+            // 全 App 唯一的呈现锚点：TabView 内部不再挂任何 fullScreenCover。
+            .fullScreenCover(item: $presentation.route) { route in
+                rootCover(for: route)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rootCover(for route: AppPresentationRoute) -> some View {
+        switch route.kind {
+        case .onboarding:
+            OnboardingView { preferredTab in
+                if let preferredTab {
+                    selectedTab = preferredTab
                 }
+                presentation.dismiss()
+            }
+            .environmentObject(settings)
+        case .review:
+            NavigationStack {
+                CaptureReviewView(
+                    store: bridgeServer.frameStore,
+                    onCleanupRecordingCache: { bridgeServer.reset() }
+                )
                 .environmentObject(settings)
             }
         }
@@ -56,7 +75,7 @@ struct PostShotApp: App {
         bridgeServer.start()
 
         if !settings.hasCompletedOnboarding {
-            showOnboarding = true
+            presentation.presentOnboardingIfNeeded()
         }
     }
 }

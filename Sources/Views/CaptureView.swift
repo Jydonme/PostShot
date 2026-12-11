@@ -11,14 +11,13 @@ struct CaptureView: View {
 
     @ObservedObject var server: FrameBridgeServer
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var presentation: AppPresentationCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    // 用 fullScreenCover(item:) 独立呈现编辑器，而不是 TabView 内嵌 NavigationStack 的 push：
-    // 录屏结束从后台切回时导航栈可能尚未就绪，push 会丢失但状态已置位，此后不再变化就无法重试，
-    // 表现为「点了只看到帧素材，切一次别的 tab 再回来才进编辑器」。cover 由 SwiftUI 直接管理
-    // 呈现层级，与导航栈是否就绪无关。
-    @State private var reviewSession: ReviewSession?
+    // 编辑器呈现统一交给根级 AppPresentationCoordinator（App 唯一的 fullScreenCover）。
+    // 挂在 tab 内容视图上的 cover 会在 tab 切换 / 后台返回时被吞掉，是「必须切一次页面」
+    // 症状的根因；这里只写协调器状态，不再自己管呈现层级。
     @State private var showSettings = false
     @State private var showPolicySheet = false
     @State private var previewIndex: Int?
@@ -54,15 +53,6 @@ struct CaptureView: View {
                         frameStore: server.frameStore
                     )
                 }
-        }
-        .fullScreenCover(item: $reviewSession) { _ in
-            NavigationStack {
-                CaptureReviewView(
-                    store: server.frameStore,
-                    onCleanupRecordingCache: { server.reset() }
-                )
-                .environmentObject(settings)
-            }
         }
         .onChange(of: server.capturePhase) { _ in updatePulseState() }
         .onChange(of: reduceMotion) { _ in updatePulseState() }
@@ -119,19 +109,19 @@ struct CaptureView: View {
     }
 
     private var recordTriggerCard: some View {
-        let presentation = phasePresentation
-        let ringColor: Color = isCapturing ? .red : (presentation.tint == .secondary ? .primary : presentation.tint)
+        let phase = phasePresentation
+        let ringColor: Color = isCapturing ? .red : (phase.tint == .secondary ? .primary : phase.tint)
 
         return VStack(spacing: 14) {
             triggerButtonRing(ringColor: ringColor)
                 .padding(.top, 4)
 
             VStack(spacing: 8) {
-                Text(presentation.title)
+                Text(phase.title)
                     .font(.title3.weight(.semibold))
 
                 Text(server.status)
-                    .capsuleLabelStyle(tint: presentation.tint)
+                    .capsuleLabelStyle(tint: phase.tint)
                     .multilineTextAlignment(.center)
 
                 Text("开启录制 · 切出页面滚动 · 停录拼接")
@@ -272,31 +262,21 @@ struct CaptureView: View {
     }
 
     private func openReview() {
-        // 先关掉可能仍挂着的帧预览 sheet，下一帧再呈现 cover，避免两个呈现同时切换被吞掉。
+        // 关掉可能仍挂着的帧预览 sheet，然后直接写根级路由。
+        // 不再用 DispatchQueue.main.async 延迟：延迟正是呈现请求被 tab 切换吞掉的窗口。
         previewIndex = nil
-        let token = server.recordingSessionToken
-        DispatchQueue.main.async {
-            guard self.server.frameCount >= 2 else { return }
-            // 每次都换成新的 item（UUID 不同），保证是一次确定的呈现，不受残留状态影响。
-            self.reviewSession = ReviewSession(token: token)
-        }
+        guard server.frameCount >= 2 else { return }
+        presentation.presentReview(token: server.recordingSessionToken)
     }
 
     private func maybeAutoOpenReview() {
         guard server.capturePhase == .finished,
               server.frameCount >= 2,
               server.recordingSessionToken != lastAutoOpenedToken,
-              scenePhase == .active,
-              reviewSession == nil else { return }
+              presentation.route == nil else { return }
         lastAutoOpenedToken = server.recordingSessionToken
         openReview()
     }
-}
-
-/// 编辑器呈现用的会话标识：每次新建 UUID，确保 fullScreenCover(item:) 一定观察到变化。
-private struct ReviewSession: Identifiable, Hashable {
-    let id = UUID()
-    let token: Int
 }
 
 private struct PreviewItem: Identifiable {

@@ -2,12 +2,14 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 「截图加壳」tab：从相册选一张截图，套上可选的设备外壳后预览、保存或分享。
 struct ShellStudioView: View {
     @StateObject private var vm = ShellStudioViewModel()
     @State private var showDevicePicker = false
     @State private var showFullscreenPreview = false
+    @State private var showFrameImporter = false
 
     var body: some View {
         NavigationStack {
@@ -25,6 +27,10 @@ struct ShellStudioView: View {
             .navigationTitle("截图加壳")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showFrameImporter = true } label: {
+                        Image(systemName: "square.dashed").foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel("导入机壳 PNG")
                     if vm.sourceImage != nil {
                         Button {
                             showFullscreenPreview = false
@@ -49,6 +55,16 @@ struct ShellStudioView: View {
             .fullScreenCover(isPresented: $showFullscreenPreview) {
                 if let image = vm.renderedImage {
                     ShellFullscreenPreview(image: image) { showFullscreenPreview = false }
+                }
+            }
+            .fileImporter(isPresented: $showFrameImporter,
+                          allowedContentTypes: [.png],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let url):
+                    vm.importCustomFrame(from: url)
+                case .failure(let error):
+                    vm.reportImportError(error)
                 }
             }
             .overlay(alignment: .top) {
@@ -198,8 +214,32 @@ struct ShellStudioView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("内容适配")
-                Picker("内容适配", selection: $vm.fitMode) {
+                sectionLabel("机壳资源")
+                HStack(spacing: 10) {
+                    Label(vm.customFrame == nil ? "内置自绘机壳" : "已导入机壳 PNG",
+                          systemImage: vm.customFrame == nil ? "square.dashed" : "checkmark.seal")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    if vm.customFrame != nil {
+                        Button("恢复内置") { vm.clearCustomFrame() }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.plain)
+                    }
+                    Button("导入 PNG") { showFrameImporter = true }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.plain)
+                }
+                Text("导入带透明屏幕挖空区的机壳 PNG，会自动识别屏幕区域（可从 Apple Design Resources 获取官方机壳后自行导入）。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                sectionLabel("截图适配")
+                Picker("截图适配", selection: $vm.fitMode) {
                     ForEach(DeviceShellRenderer.FitMode.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
@@ -240,7 +280,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("外壳为程序化矢量绘制的示意外观，按机型所属的形态族（灵动岛 / 折叠宽屏 / 刘海 / Home 键 / iPad）与屏幕比例生成，并非 Apple 官方设备渲染图。输出为紧贴机身的纯白底 PNG，不加装饰背景；全部处理在本机完成。")
+            Text("机壳引擎 v3：内置机壳为自绘位图（带透明屏幕挖空区），也可导入官方机壳 PNG；截图贴进挖空区后输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会把机壳中段纵向拉伸以保留整张长截图，「只取一屏」使用标准比例机壳。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -354,10 +394,11 @@ final class ShellStudioViewModel: ObservableObject {
     @Published private(set) var renderedImage: UIImage?
     @Published private(set) var isLoading = false
     @Published private(set) var isRendering = false
+    @Published private(set) var customFrame: DeviceShellRenderer.CustomDeviceFrame?
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell { didSet { render() } }
     @Published var finish: DeviceShellCatalog.ShellFinish = .graphite { didSet { render() } }
-    @Published var fitMode: DeviceShellRenderer.FitMode = .fill { didSet { render() } }
+    @Published var fitMode: DeviceShellRenderer.FitMode = .stretch { didSet { render() } }
 
     @Published var toastMessage: String?
     @Published var toastIsError = false
@@ -365,41 +406,94 @@ final class ShellStudioViewModel: ObservableObject {
     @Published var shareURL: URL?
 
     private var toastTask: Task<Void, Never>?
+    /// 每次 render 自增，用于丢弃过期的后台结果，避免参数快速切换时旧结果覆盖新结果。
+    private var renderGeneration = 0
 
     private func loadPickedItem() async {
         guard let item = pickerItem else {
-            sourceImage = nil
-            renderedImage = nil
+            clearSelection()
             return
         }
         isLoading = true
-        defer { isLoading = false }
         do {
-            guard let data = try await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data) else {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                isLoading = false
                 showToast("无法读取所选图片", isError: true)
                 return
             }
-            sourceImage = image
+            // 关键：解码/下采样放到后台，不在主线程构造大图，避免选图后整个界面卡死。
+            let cg = await Task.detached(priority: .userInitiated) {
+                DeviceShellRenderer.decode(data: data)
+            }.value
+            guard let cg else {
+                isLoading = false
+                showToast("无法解码所选图片", isError: true)
+                return
+            }
+            sourceImage = UIImage(cgImage: cg)
+            isLoading = false
             render()
         } catch {
+            isLoading = false
             showToast("读取图片失败：\(error.localizedDescription)", isError: true)
         }
     }
 
+    /// 后台合成：主线程只发任务、收结果，不再同步跑 UIGraphicsImageRenderer。
     private func render() {
+        renderGeneration &+= 1
+        let generation = renderGeneration
         guard let cg = sourceImage?.cgImage else {
             renderedImage = nil
+            isRendering = false
             return
         }
         isRendering = true
         let options = DeviceShellRenderer.Options(
-            shell: shell, finish: finish, fitMode: fitMode
+            shell: shell, finish: finish, fitMode: fitMode, customFrame: customFrame
         )
-        let result = DeviceShellRenderer.render(screenshot: cg, options: options)
-        renderedImage = result.map(UIImage.init(cgImage:))
-        isRendering = false
-        if result == nil { showToast("外壳生成失败，请换一张图片重试", isError: true) }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = DeviceShellRenderer.render(screenshot: cg, options: options)
+            await MainActor.run { [weak self] in
+                guard let self, self.renderGeneration == generation else { return }
+                self.renderedImage = result.map(UIImage.init(cgImage:))
+                self.isRendering = false
+                if result == nil {
+                    self.showToast("图片尺寸过大或外壳生成失败，请换一张图片重试", isError: true)
+                }
+            }
+        }
+    }
+
+    /// 从文件 App 导入带透明屏幕挖空区的机壳 PNG（相册选图会丢失 alpha 通道，所以走 fileImporter）。
+    func importCustomFrame(from url: URL) {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            // fileImporter 给的是安全作用域 URL，必须先申请访问权才能读取。
+            let didStart = url.startAccessingSecurityScopedResource()
+            defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+            let data = try? Data(contentsOf: url)
+            let frame = data.flatMap { DeviceShellRenderer.makeCustomFrame(from: $0) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard let frame else {
+                    self.showToast("未识别到透明屏幕挖空区，请使用带透明屏幕区的机壳 PNG", isError: true)
+                    return
+                }
+                self.customFrame = frame
+                self.showToast("已载入自定义机壳")
+                self.render()
+            }
+        }
+    }
+
+    func reportImportError(_ error: Error) {
+        showToast("导入失败：\(error.localizedDescription)", isError: true)
+    }
+
+    func clearCustomFrame() {
+        customFrame = nil
+        showToast("已恢复内置机壳")
+        render()
     }
 
     /// 清空当前所选图片与渲染结果；不必再挑一张别的图来顶掉旧的。
@@ -409,6 +503,7 @@ final class ShellStudioViewModel: ObservableObject {
         renderedImage = nil
         isLoading = false
         isRendering = false
+        renderGeneration &+= 1
         shareURL = nil
         isShowingShare = false
     }
