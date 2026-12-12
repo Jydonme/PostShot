@@ -50,10 +50,17 @@ enum DeviceShellRenderer {
 
     /// 后台：从相册原始数据创建限尺寸的 CGImage，不把整图解码进内存。
     /// 上限放宽到 8192 长边，保证长截图不被下采样成糊图。
+    ///
+    /// `kCGImageSourceCreateThumbnailWithTransform` 必须为 true：ImageIO 的缩略图默认
+    /// **不应用** EXIF/TIFF orientation，而相册里带 orientation（如 3 = 旋转 180°）的图片
+    /// 在相册中由 UIKit 摆正，纯 CG 路径直接 `ctx.draw` 这些原始像素就会得到旋转 180° 的结果。
+    /// 该选项把方向变换烘焙进缩略图像素，使截图与内置机壳 PNG（无 orientation）走同一套
+    /// 无歧义的绘制坐标系。缺了它是「真机壳正立、屏幕内容整体倒置」的根因。
     static func decode(data: Data, maxPixel: Int = 8192) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -86,6 +93,7 @@ enum DeviceShellRenderer {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 2048,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -159,8 +167,14 @@ enum DeviceShellRenderer {
                                             y: screenRect.midY - h / 2,
                                             width: w, height: h))
         } else {
-            // stretch：screenRect 已按截图高度推导，1:1 铺满，不裁不缩。
-            ctx.draw(screenshot, in: screenRect)
+            // stretch：screenRect.width 已等于 imgW，按宽度等比绘制，绝不纵向拉伸。
+            // targetScreenH = max(imgH, holeScreenH)：当截图比标准屏幕区矮时，
+            // 下方由白底承接留白，而不是把整张图拉长造成文字挤压变形。
+            let scale = screenRect.width / imgW
+            ctx.draw(screenshot, in: CGRect(x: screenRect.minX,
+                                            y: screenRect.minY,
+                                            width: screenRect.width,
+                                            height: imgH * scale))
         }
         ctx.restoreGState()
 

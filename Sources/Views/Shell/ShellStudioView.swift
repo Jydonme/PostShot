@@ -10,6 +10,7 @@ struct ShellStudioView: View {
     @State private var showDevicePicker = false
     @State private var showFullscreenPreview = false
     @State private var showFrameImporter = false
+    @State private var showRecentShells = false
 
     var body: some View {
         NavigationStack {
@@ -27,10 +28,12 @@ struct ShellStudioView: View {
             .navigationTitle("截图加壳")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { showFrameImporter = true } label: {
-                        Image(systemName: "square.dashed").foregroundStyle(.primary)
+                    // 原来这里挂的是「导入机壳 PNG」的 square.dashed，图标与功能毫无关联，
+                    // 看起来像「最近项目」却又点不出历史记录。改成名副其实的历史记录入口。
+                    Button { showRecentShells = true } label: {
+                        Image(systemName: "clock.arrow.circlepath").foregroundStyle(.primary)
                     }
-                    .accessibilityLabel("导入机壳 PNG")
+                    .accessibilityLabel("历史记录：最近使用的机壳")
                     if vm.sourceImage != nil {
                         Button {
                             showFullscreenPreview = false
@@ -48,6 +51,9 @@ struct ShellStudioView: View {
             }
             .sheet(isPresented: $showDevicePicker) {
                 DeviceShellPickerSheet(selection: $vm.shell)
+            }
+            .sheet(isPresented: $showRecentShells) {
+                RecentShellsSheet(vm: vm)
             }
             .sheet(isPresented: $vm.isShowingShare) {
                 if let url = vm.shareURL { ShareSheet(items: [url]) }
@@ -82,7 +88,10 @@ struct ShellStudioView: View {
             // SwiftUI 会在 body 重算时向 Picker / Binding 回写同值，didSet 无条件触发，
             // 与 render() 发布的 isRendering 形成主线程无限循环 → 选图后整页卡死。
             .onChange(of: vm.pickerItem) { _ in vm.loadPickedItem() }
-            .onChange(of: vm.shell) { _ in vm.requestRender() }
+            .onChange(of: vm.shell) { newValue in
+                vm.recordShellUse(newValue)
+                vm.requestRender()
+            }
             .onChange(of: vm.fitMode) { _ in vm.requestRender() }
         }
     }
@@ -102,11 +111,17 @@ struct ShellStudioView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { showFullscreenPreview = true }
             } else {
-                AppleEmptyStateView(
-                    systemImage: "iphone",
-                    title: "选择一张截图",
-                    subtitle: "从相册挑一张截图，选好机型，直接套上真实机壳。"
-                )
+                // 整个空状态就是选图按钮：不必再去右上角找「+」。
+                PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
+                    AppleEmptyStateView(
+                        systemImage: "iphone",
+                        title: "选择一张截图",
+                        subtitle: "点这里从相册挑一张截图，选好机型，直接套上真实机壳。"
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity)
@@ -256,7 +271,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v5：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会像 Enlay 的长截图模式那样让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v6：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会像 Enlay 的长截图模式那样让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。v6 修正了相册图片 EXIF 方向未生效造成的屏幕内容整体倒置，并改为等比绘制避免拉伸变形。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -264,6 +279,57 @@ struct ShellStudioView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .appleCard(cornerRadius: 16)
+    }
+}
+
+// MARK: - Recent shells sheet
+
+/// 「历史记录」：最近用过的机壳，点一条即可切回该机型。
+/// 与右上角时钟图标一一对应，避免「图标像最近项目、点开却是文件导入」的歧义。
+private struct RecentShellsSheet: View {
+    @ObservedObject var vm: ShellStudioViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("最近使用") {
+                    if vm.recentShells.isEmpty {
+                        Text("还没有使用过的机壳").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(vm.recentShells) { shell in
+                            Button {
+                                vm.shell = shell
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: shell.family.symbolName)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24)
+                                    Text(shell.name).foregroundStyle(.primary)
+                                    Spacer()
+                                    if vm.shell == shell {
+                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Text("需要自定义机壳时，可在页面下方「机壳资源」里点「导入 PNG」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("历史记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }
 
@@ -373,6 +439,29 @@ final class ShellStudioViewModel: ObservableObject {
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell
     @Published var fitMode: DeviceShellRenderer.FitMode = .stretch
+
+    /// 最近使用的机壳（最多 6 个），与工具栏「历史记录」入口一一对应。
+    @Published private(set) var recentShells: [DeviceShell] = []
+    private static let recentShellsKey = "postshot.recentShells.v1"
+
+    init() {
+        let names = UserDefaults.standard.stringArray(forKey: Self.recentShellsKey) ?? []
+        recentShells = names.compactMap { name in
+            DeviceShellCatalog.all.first { $0.resourceName == name }
+        }
+        // 默认机型也记一条，首次打开历史记录不会是空的。
+        recordShellUse(shell)
+    }
+
+    func recordShellUse(_ shell: DeviceShell) {
+        var names = [shell.resourceName]
+        names += recentShells.filter { $0.resourceName != shell.resourceName }.map(\.resourceName)
+        names = Array(names.prefix(6))
+        UserDefaults.standard.set(names, forKey: Self.recentShellsKey)
+        recentShells = names.compactMap { name in
+            DeviceShellCatalog.all.first { $0.resourceName == name }
+        }
+    }
 
     @Published var toastMessage: String?
     @Published var toastIsError = false
