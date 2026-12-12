@@ -277,7 +277,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v12：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源，覆盖 iPhone 5c 至 iPhone 17 Pro Max 及多代 iPad 的官方配色）。机型与颜色名采用 Apple 中国大陆官网发布时的官方中文命名，颜色后附实心圆色点（色值取自对应机壳 PNG 的边框像素）；屏幕区几何用 iPhoneMirror 机型元数据与素材像素实测双重核对。输出为**透明底 PNG**（机壳轮廓之外全透明）。截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景，四角不再溢出直角方块，灵动岛与圆角按真机壳精确融合。本版移除「长图完整」，机壳始终保持标准比例，截图居中缩放铺满一屏。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v13：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG，覆盖 iPhone 5c 至 iPhone 18 Pro Max 及多代 iPad 的官方配色。本版按 iPhoneMirror 的 94 机型／309 配色权威全集做差集补全，新增 iPhone 18 Pro／Pro Max、iPhone 15 系列、iPhone Air、iPad Air（第 5 代、M2、M4）、iPad Pro（M4／M5）、iPad（第 10 代）、iPad mini（A17 Pro／A20 Pro）等机型；素材来自 Apple 官方 Bezel 磁盘映像与 appleframer.com、device-frames-media、fastlane/frameit-frames 的公开镜像，每款均以官方元数据 sha256 逐字节核验。机型与颜色名采用 Apple 中国大陆官网发布时的官方中文命名，颜色后附实心圆色点（取自机壳边框像素，浅色系回退到官方展示色）；屏幕区几何全部取自权威元数据。输出为**透明底 PNG**。截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景；机壳保持标准比例，截图居中缩放铺满一屏。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
