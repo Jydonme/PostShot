@@ -271,7 +271,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v6：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。「长图完整」会像 Enlay 的长截图模式那样让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。v6 修正了相册图片 EXIF 方向未生效造成的屏幕内容整体倒置，并改为等比绘制避免拉伸变形。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v7：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。合成流程改为与开源 frameme 同构：默认 CG 坐标系、截图与机壳走同一条绘制路径，不再做多余的坐标系翻转；「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览改为纯 SwiftUI 缩放，不再卡死或切换深色模式。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -389,29 +389,43 @@ private struct DeviceShellPickerSheet: View {
 
 // MARK: - Fullscreen preview
 
-/// 全屏查看加壳结果：黑底 + 捏合/双击缩放，单击或点关闭按钮退出。
+/// 全屏查看加壳结果：黑底 + 纯 SwiftUI 捏合缩放，单击或点关闭按钮退出。
+///
+/// 之前套用编辑器的 `ZoomableScrollView`（UIViewRepresentable + UIHostingController +
+/// 约束布局）来显示 16 MB 的合成大图，点开后布局循环把主线程卡死；且
+/// `.preferredColorScheme(.dark)` 会把整个 App 带进深色模式。
+/// 这里改成纯 SwiftUI 的 `MagnificationGesture`，不再有 UIViewRepresentable 更新循环，
+/// 也不改系统配色。
 private struct ShellFullscreenPreview: View {
     let image: UIImage
     let onClose: () -> Void
+    @State private var zoom: CGFloat = 1
+    @GestureState private var pinch: CGFloat = 1
 
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
-            ZoomableScrollView(zoomedScale: 3.0, onSingleTap: onClose) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity)
-            }
-            .ignoresSafeArea()
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .scaleEffect(zoom * pinch)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    MagnificationGesture()
+                        .updating($pinch) { value, state, _ in state = value }
+                        .onEnded { value in zoom = min(6, max(1, zoom * value)) }
+                )
+                .onTapGesture { onClose() }
+                .ignoresSafeArea()
 
             HStack {
                 GlassCircleButton(systemImage: "xmark", accessibilityLabel: "关闭") {
                     onClose()
                 }
                 Spacer()
-                Text("单击关闭 · 双击放大")
+                Text("单击关闭 · 捏合放大")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 12)
@@ -421,7 +435,6 @@ private struct ShellFullscreenPreview: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
         }
-        .preferredColorScheme(.dark)
     }
 }
 

@@ -141,102 +141,111 @@ enum DeviceShellRenderer {
         let screenCorner = min(max(2, frameW * 0.035),
                                min(screenRect.width, screenRect.height) * 0.12)
 
-        // 3) 纯 CG 画布（左上原点）→ 白底 → 截图 → 三段式拉伸机壳
+        // 3) 与 joshluongo/frameme 的 CompositeImage.create 同构：
+        //    `CGContext(data:)` 用**默认（identity）CTM**，不做 translate/scale 翻转，
+        //    白底 → 截图 → 机壳整图，最后 makeImage()。frameme 是已验证可用的带壳截图实现，
+        //    它从不翻转 CTM；我们此前多翻了一次，又在 detectScreenHole 里翻回左上原点，
+        //    两套坐标系反复换算，正是「机壳正立、屏幕内容倒置」反复修不好的根源。
+        //    所有逻辑坐标仍是左上原点，只在绘制前统一换算成左下原点。
+        let H = canvas.height
+        func flipped(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height)
+        }
         guard let ctx = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
                                   bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { return nil }
-        ctx.translateBy(x: 0, y: canvas.height)
-        ctx.scaleBy(x: 1, y: -1)
 
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(origin: .zero, size: canvas))
 
         ctx.saveGState()
-        ctx.addPath(CGPath(roundedRect: screenRect, cornerWidth: screenCorner,
+        ctx.addPath(CGPath(roundedRect: flipped(screenRect), cornerWidth: screenCorner,
                            cornerHeight: screenCorner, transform: nil))
         ctx.clip()
         if options.fitMode == .oneScreen {
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
-            ctx.fill(screenRect)
+            ctx.fill(flipped(screenRect))
             // 居中缩放铺满（aspect fill），修掉旧版「1:1 不缩放导致留白/错位」。
             let scale = max(screenRect.width / imgW, screenRect.height / imgH)
             let w = imgW * scale, h = imgH * scale
-            ctx.draw(screenshot, in: CGRect(x: screenRect.midX - w / 2,
-                                            y: screenRect.midY - h / 2,
-                                            width: w, height: h))
+            let r = CGRect(x: screenRect.midX - w / 2,
+                           y: screenRect.midY - h / 2,
+                           width: w, height: h)
+            ctx.draw(screenshot, in: flipped(r))
         } else {
             // stretch：screenRect.width 已等于 imgW，按宽度等比绘制，绝不纵向拉伸。
             // targetScreenH = max(imgH, holeScreenH)：当截图比标准屏幕区矮时，
             // 下方由白底承接留白，而不是把整张图拉长造成文字挤压变形。
             let scale = screenRect.width / imgW
-            ctx.draw(screenshot, in: CGRect(x: screenRect.minX,
-                                            y: screenRect.minY,
-                                            width: screenRect.width,
-                                            height: imgH * scale))
+            let r = CGRect(x: screenRect.minX, y: screenRect.minY,
+                           width: screenRect.width, height: imgH * scale)
+            ctx.draw(screenshot, in: flipped(r))
         }
         ctx.restoreGState()
 
-        drawStretchedFrame(ctx, sheet: sheet, deviceRect: deviceRect, k: k,
-                           stretchAmount: stretchAmount, hole: hole)
+        // 先把机壳三段式拉伸成一张独立 CGImage，再像 frameme 的 clipImage 那样
+        // 用同一个 ctx.draw 叠到主画布上：两张图走完全相同的绘制路径，方向必然一致。
+        if let stretched = makeStretchedFrame(sheet: sheet, k: k,
+                                              stretchAmount: stretchAmount, hole: hole) {
+            ctx.draw(stretched, in: flipped(deviceRect))
+        }
         return ctx.makeImage()
     }
 
-    /// 机壳中段纵向拉伸，上下 cap 原样。
+    /// 把机壳 PNG 三段式纵向拉伸成一张独立 CGImage。
     ///
-    /// 用 `clip + translate/scale + CGContext.draw(整图)` 实现分段，而不是 `CGImage.cropping`：
-    /// cropping 的 rect 原点方向在不同来源的 CGImage 上容易理解错，而主画布已经翻成
-    /// 左上原点逻辑坐标，`ctx.draw(cgImage, in:)` 在此坐标系下恒定正立，方向无歧义。
-    /// 也不依赖 UIImage.resizableImage（后台线程会走 UIKit 图像缓存）。
-    private static func drawStretchedFrame(
-        _ ctx: CGContext, sheet: FrameSheet, deviceRect: CGRect,
-        k: CGFloat, stretchAmount: CGFloat, hole: CGRect
-    ) {
-        let sh = CGFloat(sheet.image.height)
+    /// 与 frameme 的 `clipImage` 同构：identity CTM + `clip(to:)` + `draw(整图)` + `makeImage()`，
+    /// **不做任何 translate/scale**。靠 `ctx.draw(image, in: rect)` 的 rect 表达
+    /// 「图像源 y(0 在图像顶部) → 目标 Y」的仿射映射：`Y = rect.maxY - y * rect.height/sh`。
+    /// 三段各自解出 rect，即可得到上/下 cap 原样、中段拉伸的整张机壳。
+    private static func makeStretchedFrame(sheet: FrameSheet, k: CGFloat,
+                                           stretchAmount: CGFloat, hole: CGRect) -> CGImage? {
+        let sw = CGFloat(sheet.image.width), sh = CGFloat(sheet.image.height)
         let topCap = min(sh * 0.45, hole.minY + hole.height * 0.075)
         let bottomCap = min(sh * 0.45, sh - hole.maxY + 2)
         let midH = max(1, sh - topCap - bottomCap)
         let topH = topCap * k
         let bottomH = bottomCap * k
         let midTargetH = midH * k + stretchAmount
-        let imageHeight = sh * k
+        let frameW = max(1, Int((sw * k).rounded()))
+        let frameH = max(1, Int((sh * k + stretchAmount).rounded()))
+        guard let ctx = CGContext(data: nil, width: frameW, height: frameH,
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        let W = CGFloat(frameW), FH = CGFloat(frameH)
 
-        let topRect = CGRect(x: deviceRect.minX, y: deviceRect.minY,
-                             width: deviceRect.width, height: topH)
-        let midRect = CGRect(x: deviceRect.minX, y: deviceRect.minY + topH,
-                             width: deviceRect.width, height: midTargetH)
-        let bottomRect = CGRect(x: deviceRect.minX, y: deviceRect.maxY - bottomH,
-                                width: deviceRect.width, height: bottomH)
+        // 三段裁剪区（左下原点，从下到上）：bottom + mid + top = FH
+        let bottomClip = CGRect(x: 0, y: 0, width: W, height: bottomH)
+        let midClip = CGRect(x: 0, y: bottomH, width: W, height: midTargetH)
+        let topClip = CGRect(x: 0, y: bottomH + midTargetH, width: W, height: topH)
 
-        // 上段：整图按 k 绘制，图像源 y ∈ [0, topCap] 正好落在 topRect。
-        drawFrameBand(ctx, sheet.image, deviceRect: deviceRect, clip: topRect,
-                      originY: deviceRect.minY, imageTopY: 0,
-                      scaleY: 1, imageHeight: imageHeight)
+        // ① 上段：源 y∈[0, topCap] → Y∈[FH-topH, FH]，映射 Y = FH - y*k。
+        drawBand(ctx, sheet.image, clip: topClip,
+                 rect: CGRect(x: 0, y: FH - sh * k, width: W, height: sh * k))
 
-        // 中段：图像源 y ∈ [topCap, topCap+midH] 线性拉伸到 midTargetH。
-        drawFrameBand(ctx, sheet.image, deviceRect: deviceRect, clip: midRect,
-                      originY: midRect.minY, imageTopY: -topCap * k,
-                      scaleY: midTargetH / (midH * k), imageHeight: imageHeight)
+        // ② 中段：源 y∈[topCap, topCap+midH] → Y∈[bottomH, bottomH+midTargetH]。
+        let midSlope = midTargetH / midH
+        let midRectH = sh * midSlope
+        let midMaxY = bottomH + (topCap + midH) * midSlope
+        drawBand(ctx, sheet.image, clip: midClip,
+                 rect: CGRect(x: 0, y: midMaxY - midRectH, width: W, height: midRectH))
 
-        // 下段：图像源 y ∈ [sh-bottomCap, sh] 落在 bottomRect。
-        drawFrameBand(ctx, sheet.image, deviceRect: deviceRect, clip: bottomRect,
-                      originY: bottomRect.minY, imageTopY: -(sh - bottomCap) * k,
-                      scaleY: 1, imageHeight: imageHeight)
+        // ③ 下段：源 y∈[sh-bottomCap, sh] → Y∈[0, bottomH]，映射 Y = (sh-y)*k。
+        drawBand(ctx, sheet.image, clip: bottomClip,
+                 rect: CGRect(x: 0, y: 0, width: W, height: sh * k))
+        return ctx.makeImage()
     }
 
-    private static func drawFrameBand(
-        _ ctx: CGContext, _ image: CGImage, deviceRect: CGRect,
-        clip: CGRect, originY: CGFloat, imageTopY: CGFloat,
-        scaleY: CGFloat, imageHeight: CGFloat
-    ) {
-        guard clip.width > 0, clip.height > 0 else { return }
+    private static func drawBand(_ ctx: CGContext, _ image: CGImage,
+                                 clip: CGRect, rect: CGRect) {
+        guard clip.width > 0, clip.height > 0, rect.width > 0, rect.height > 0 else { return }
         ctx.saveGState()
-        ctx.clip(to: clip)                       // 先固定裁剪区（设备坐标）
-        ctx.translateBy(x: 0, y: originY)
-        ctx.scaleBy(x: 1, y: scaleY)
-        ctx.draw(image, in: CGRect(x: deviceRect.minX, y: imageTopY,
-                                   width: deviceRect.width, height: imageHeight))
+        ctx.clip(to: clip)
+        ctx.draw(image, in: rect)
         ctx.restoreGState()
     }
 
