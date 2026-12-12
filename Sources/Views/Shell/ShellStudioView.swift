@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import AVFoundation
+import AVKit
+import Foundation
 import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+/// 加壳页的两种素材：静态截图 → 透明底 PNG；屏幕录制 → 带壳 MP4。
+enum ShellSourceMode: String, CaseIterable, Identifiable {
+    case screenshot = "截图"
+    case video = "录屏"
+    var id: String { rawValue }
+}
 
 /// 机壳配色实心圆：色值从对应机壳 PNG 的边框像素采样，与真机壳颜色一致。
 private struct ShellSwatch: View {
@@ -18,7 +28,7 @@ private struct ShellSwatch: View {
     }
 }
 
-/// 「截图加壳」tab：从相册选一张截图，套上可选的设备外壳后预览、保存或分享。
+/// 「加壳」tab：截图或录屏套上真实设备外壳后预览、保存或分享。
 struct ShellStudioView: View {
     @StateObject private var vm = ShellStudioViewModel()
     @State private var showDevicePicker = false
@@ -30,8 +40,9 @@ struct ShellStudioView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    modePicker
                     previewCard
-                    if vm.sourceImage != nil { controlsCard }
+                    if vm.hasSource { controlsCard }
                     actionButtons
                     noteCard
                 }
@@ -39,28 +50,33 @@ struct ShellStudioView: View {
                 .padding(.vertical, 12)
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("截图加壳")
+            .navigationTitle("加壳")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    // 原来这里挂的是「导入机壳 PNG」的 square.dashed，图标与功能毫无关联，
-                    // 看起来像「最近项目」却又点不出历史记录。改成名副其实的历史记录入口。
                     Button { showRecentShells = true } label: {
                         Image(systemName: "clock.arrow.circlepath").foregroundStyle(.primary)
                     }
                     .accessibilityLabel("历史记录：最近使用的机壳")
-                    if vm.sourceImage != nil {
+                    if vm.hasSource {
                         Button {
                             showFullscreenPreview = false
                             vm.clearSelection()
                         } label: {
                             Image(systemName: "trash").foregroundStyle(.primary)
                         }
-                        .accessibilityLabel("清除所选图片")
+                        .accessibilityLabel("清除所选素材")
                     }
-                    PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
-                        Image(systemName: "plus").foregroundStyle(.primary)
+                    if vm.mode == .screenshot {
+                        PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
+                            Image(systemName: "plus").foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("从相册选图")
+                    } else {
+                        PhotosPicker(selection: $vm.videoPickerItem, matching: .videos, photoLibrary: .shared()) {
+                            Image(systemName: "plus").foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("从相册选录屏")
                     }
-                    .accessibilityLabel("从相册选图")
                 }
             }
             .sheet(isPresented: $showDevicePicker) {
@@ -73,7 +89,9 @@ struct ShellStudioView: View {
                 if let url = vm.shareURL { ShareSheet(items: [url]) }
             }
             .fullScreenCover(isPresented: $showFullscreenPreview) {
-                if let image = vm.renderedImage {
+                if vm.mode == .video, let url = vm.exportedVideoURL {
+                    ShellVideoFullscreenPreview(url: url) { showFullscreenPreview = false }
+                } else if let image = vm.previewImage {
                     ShellFullscreenPreview(image: image) { showFullscreenPreview = false }
                 }
             }
@@ -101,13 +119,23 @@ struct ShellStudioView: View {
             // 用 onChange 显式驱动，绝不在 @Published 的 didSet 里触发渲染：
             // SwiftUI 会在 body 重算时向 Picker / Binding 回写同值，didSet 无条件触发，
             // 与 render() 发布的 isRendering 形成主线程无限循环 → 选图后整页卡死。
+            .onChange(of: vm.mode) { _ in vm.resetForModeSwitch() }
             .onChange(of: vm.pickerItem) { _ in vm.loadPickedItem() }
-            .onChange(of: vm.shell) { newValue in
-                vm.recordShellUse(newValue)
-                vm.requestRender()
-            }
+            .onChange(of: vm.videoPickerItem) { _ in vm.loadPickedVideo() }
+            .onChange(of: vm.shell) { newValue in vm.shellDidChange(newValue) }
             // v12：截图适配固定为「只取一屏」，不再暴露切换入口。
         }
+    }
+
+    // MARK: - Mode
+
+    private var modePicker: some View {
+        Picker("素材类型", selection: $vm.mode) {
+            ForEach(ShellSourceMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
     }
 
     // MARK: - Preview
@@ -115,9 +143,17 @@ struct ShellStudioView: View {
     private var previewCard: some View {
         ZStack {
             Color(.secondarySystemGroupedBackground)
-            if vm.isLoading || vm.isRendering {
-                ProgressView(vm.isLoading ? "正在读取图片…" : "正在生成外壳…")
-            } else if let image = vm.renderedImage {
+            if vm.isLoading || vm.isRendering || vm.isExporting {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text(vm.isExporting
+                         ? "正在生成带壳视频… \(Int(vm.exportProgress * 100))%"
+                         : (vm.isLoading ? (vm.mode == .video ? "正在读取录屏…" : "正在读取图片…")
+                                        : "正在生成外壳…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let image = vm.previewImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -125,17 +161,7 @@ struct ShellStudioView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { showFullscreenPreview = true }
             } else {
-                // 整个空状态就是选图按钮：不必再去右上角找「+」。
-                PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
-                    AppleEmptyStateView(
-                        systemImage: "iphone",
-                        title: "选择一张截图",
-                        subtitle: "点这里从相册挑一张截图，选好机型，直接套上真实机壳。"
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                emptyState
             }
         }
         .frame(maxWidth: .infinity)
@@ -145,9 +171,20 @@ struct ShellStudioView: View {
             RoundedRectangle(cornerRadius: DesignTokens.cardCornerRadius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         )
+        .overlay {
+            if vm.mode == .video, vm.videoPoster != nil {
+                Image(systemName: vm.exportedVideoURL == nil ? "film" : "play.circle.fill")
+                    .font(.system(size: vm.exportedVideoURL == nil ? 26 : 44))
+                    .foregroundStyle(.white.opacity(vm.exportedVideoURL == nil ? 0.5 : 0.9))
+                    .shadow(radius: 6)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
-            if let image = vm.renderedImage {
-                Text("\(image.cgImage?.width ?? 0) × \(image.cgImage?.height ?? 0) px")
+            if vm.previewImage != nil {
+                Text(vm.mode == .video
+                     ? (vm.videoDuration.map { "录屏 · \($0) · 首帧预览" } ?? "录屏 · 首帧预览")
+                     : "\(vm.previewImage?.cgImage?.width ?? 0) × \(vm.previewImage?.cgImage?.height ?? 0) px")
                     .font(.caption2.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -157,7 +194,7 @@ struct ShellStudioView: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if vm.renderedImage != nil {
+            if vm.previewImage != nil {
                 Button {
                     showFullscreenPreview = true
                 } label: {
@@ -167,9 +204,34 @@ struct ShellStudioView: View {
                         .padding(8)
                         .background(.ultraThinMaterial, in: Circle())
                 }
-                .accessibilityLabel("全屏预览")
+                .accessibilityLabel(vm.mode == .video && vm.exportedVideoURL != nil ? "全屏播放" : "全屏预览")
                 .padding(10)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        let content = AppleEmptyStateView(
+            systemImage: vm.mode == .video ? "video" : "iphone",
+            title: vm.mode == .video ? "选择一段录屏" : "选择一张截图",
+            subtitle: vm.mode == .video
+                ? "点这里从相册挑一段录屏，选好机型，生成套着真实机壳的 MP4 视频。"
+                : "点这里从相册挑一张截图，选好机型，直接套上真实机壳。"
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+
+        if vm.mode == .video {
+            PhotosPicker(selection: $vm.videoPickerItem, matching: .videos, photoLibrary: .shared()) {
+                content
+            }
+            .buttonStyle(.plain)
+        } else {
+            PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
+                content
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -178,16 +240,23 @@ struct ShellStudioView: View {
     private var controlsCard: some View {
         VStack(spacing: 18) {
             HStack(spacing: 10) {
-                PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
-                    Label("重新选图", systemImage: "photo.on.rectangle.angled")
+                if vm.mode == .video {
+                    PhotosPicker(selection: $vm.videoPickerItem, matching: .videos, photoLibrary: .shared()) {
+                        Label("重新选录屏", systemImage: "video.badge.plus")
+                    }
+                    .buttonStyle(AppleSecondaryButtonStyle())
+                } else {
+                    PhotosPicker(selection: $vm.pickerItem, matching: .images, photoLibrary: .shared()) {
+                        Label("重新选图", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .buttonStyle(AppleSecondaryButtonStyle())
                 }
-                .buttonStyle(AppleSecondaryButtonStyle())
 
                 Button {
                     showFullscreenPreview = false
                     vm.clearSelection()
                 } label: {
-                    Label("清除图片", systemImage: "trash")
+                    Label(vm.mode == .video ? "清除录屏" : "清除图片", systemImage: "trash")
                 }
                 .buttonStyle(AppleSecondaryButtonStyle())
             }
@@ -216,6 +285,16 @@ struct ShellStudioView: View {
                     .appleCard(cornerRadius: 16)
                 }
                 .buttonStyle(AppleCardPressButtonStyle())
+            }
+
+            if vm.mode == .video {
+                VStack(alignment: .leading, spacing: 6) {
+                    sectionLabel("录屏输出")
+                    Text("画面按机壳屏幕区居中铺满，机壳保持标准比例；原声随视频保留。MP4/H.264 不带 alpha 通道，机壳之外的区域在成片里呈黑色（截图模式仍是透明底 PNG）。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -256,28 +335,65 @@ struct ShellStudioView: View {
 
     private var actionButtons: some View {
         VStack(spacing: 10) {
-            Button {
-                Task { await vm.saveToPhotos() }
-            } label: {
-                Label("保存到相册", systemImage: "square.and.arrow.down")
-            }
-            .buttonStyle(ApplePrimaryButtonStyle())
-            .disabled(vm.renderedImage == nil)
+            if vm.mode == .screenshot {
+                Button {
+                    Task { await vm.saveToPhotos() }
+                } label: {
+                    Label("保存到相册", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(ApplePrimaryButtonStyle())
+                .disabled(vm.renderedImage == nil)
 
-            Button {
-                vm.prepareShare()
-            } label: {
-                Label("分享加壳截图", systemImage: "square.and.arrow.up")
+                Button {
+                    vm.prepareShare()
+                } label: {
+                    Label("分享加壳截图", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(AppleSecondaryButtonStyle())
+                .disabled(vm.renderedImage == nil)
+            } else if vm.exportedVideoURL == nil {
+                Button {
+                    Task { await vm.exportVideo() }
+                } label: {
+                    Label(vm.isExporting
+                          ? "正在生成… \(Int(vm.exportProgress * 100))%"
+                          : "生成带壳视频", systemImage: "film")
+                }
+                .buttonStyle(ApplePrimaryButtonStyle())
+                .disabled(vm.sourceVideoURL == nil || vm.isExporting)
+
+                Text("先生成带壳视频，再保存或分享；更换机壳后需重新生成。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                Button {
+                    Task { await vm.saveVideo() }
+                } label: {
+                    Label("保存到相册", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(ApplePrimaryButtonStyle())
+
+                Button {
+                    vm.prepareVideoShare()
+                } label: {
+                    Label("分享加壳视频", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(AppleSecondaryButtonStyle())
+
+                Button {
+                    Task { await vm.exportVideo() }
+                } label: {
+                    Text("重新生成带壳视频").font(.caption)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(AppleSecondaryButtonStyle())
-            .disabled(vm.renderedImage == nil)
         }
     }
 
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v13：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG，覆盖 iPhone 5c 至 iPhone 18 Pro Max 及多代 iPad 的官方配色。本版按 iPhoneMirror 的 94 机型／309 配色权威全集做差集补全，新增 iPhone 18 Pro／Pro Max、iPhone 15 系列、iPhone Air、iPad Air（第 5 代、M2、M4）、iPad Pro（M4／M5）、iPad（第 10 代）、iPad mini（A17 Pro／A20 Pro）等机型；素材来自 Apple 官方 Bezel 磁盘映像与 appleframer.com、device-frames-media、fastlane/frameit-frames 的公开镜像，每款均以官方元数据 sha256 逐字节核验。机型与颜色名采用 Apple 中国大陆官网发布时的官方中文命名，颜色后附实心圆色点（取自机壳边框像素，浅色系回退到官方展示色）；屏幕区几何全部取自权威元数据。输出为**透明底 PNG**。截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景；机壳保持标准比例，截图居中缩放铺满一屏。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v14：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG，覆盖 iPhone 5c 至 iPhone 18 Pro Max 及多代 iPad 的官方配色。机型按 iPhone / iPad 两大类分级：iPhone 依发布时间由新到旧，iPad 先分产品线再按代由新到旧；颜色名采用 Apple 中国大陆官网发布时的官方中文命名，后附实心圆色点。截图模式输出透明底 PNG，画面完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角；录屏模式用 AVFoundation 自定义视频合成器逐帧把画面铺进挖空区、按遮罩裁掉圆角外侧，再叠上机壳位图，导出保留原声的 MP4。屏幕区几何全部取自权威元数据，素材均以官方元数据 sha256 逐字节核验。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -346,25 +462,34 @@ private struct DeviceShellPickerSheet: View {
     @Binding var selection: DeviceShell
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var category: DeviceShellCatalog.DeviceShellCategory.Kind = .iPhone
 
-    private var filtered: [DeviceShellGroup] {
+    /// 只在当前大类里按「代」分组搜索；代际顺序由 Catalog 的发布时间规则给出。
+    private var generations: [DeviceShellCatalog.DeviceShellGeneration] {
+        let gens = DeviceShellCatalog.categories.first { $0.kind == category }?.generations ?? []
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return DeviceShellCatalog.groups }
-        return DeviceShellCatalog.groups.compactMap { group in
-            let hits = group.devices.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
-            return hits.isEmpty ? nil : DeviceShellGroup(title: group.title, devices: hits)
+        guard !trimmed.isEmpty else { return gens }
+        return gens.compactMap { gen in
+            let hits = gen.devices.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+            return hits.isEmpty ? nil
+                : DeviceShellCatalog.DeviceShellGeneration(title: gen.title, devices: hits)
         }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                if filtered.isEmpty {
-                    Text("没有匹配的机型").foregroundStyle(.secondary)
+                Section {
+                    Text("按发布时间由新到旧排列；iPad 先分产品线，再按代排列。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if generations.isEmpty {
+                    Text("没有匹配的机型或配色").foregroundStyle(.secondary)
                 } else {
-                    ForEach(filtered) { group in
-                        Section(group.title) {
-                            ForEach(group.devices) { device in
+                    ForEach(generations) { gen in
+                        Section {
+                            ForEach(gen.devices) { device in
                                 Button {
                                     selection = device
                                     dismiss()
@@ -379,11 +504,24 @@ private struct DeviceShellPickerSheet: View {
                                     }
                                 }
                             }
+                        } header: {
+                            Text("\(gen.title) · \(gen.devices.count) 款")
                         }
                     }
                 }
             }
-            .searchable(text: $query, prompt: "搜索机型，如 iPhone 14 / iPad Pro")
+            .safeAreaInset(edge: .top) {
+                Picker("设备大类", selection: $category) {
+                    ForEach(DeviceShellCatalog.DeviceShellCategory.Kind.allCases) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color(.systemGroupedBackground))
+            }
+            .searchable(text: $query, prompt: "搜索机型或配色，如 iPhone 18 / 深空黑色")
             .navigationTitle("设备外壳")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -446,16 +584,63 @@ private struct ShellFullscreenPreview: View {
     }
 }
 
+/// 录屏模式：全屏播放已生成的带壳 MP4。
+private struct ShellVideoFullscreenPreview: View {
+    let url: URL
+    let onClose: () -> Void
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+            if let player {
+                VideoPlayer(player: player).ignoresSafeArea()
+            }
+            HStack {
+                GlassCircleButton(systemImage: "xmark", accessibilityLabel: "关闭") {
+                    onClose()
+                }
+                Spacer()
+                Text("点关闭按钮退出 · 可拖动进度")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+        .onAppear {
+            let newPlayer = AVPlayer(url: url)
+            player = newPlayer
+            newPlayer.play()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+}
+
 // MARK: - View model
 
 @MainActor
 final class ShellStudioViewModel: ObservableObject {
     // 全部 @Published 都不带 didSet 副作用；渲染由 View 的 onChange 显式驱动。
+    @Published var mode: ShellSourceMode = .screenshot
     @Published var pickerItem: PhotosPickerItem?
+    @Published var videoPickerItem: PhotosPickerItem?
     @Published private(set) var sourceImage: UIImage?
     @Published private(set) var renderedImage: UIImage?
+    @Published private(set) var sourceVideoURL: URL?
+    @Published private(set) var videoPoster: UIImage?
+    @Published private(set) var videoDuration: String?
+    @Published private(set) var exportedVideoURL: URL?
     @Published private(set) var isLoading = false
     @Published private(set) var isRendering = false
+    @Published private(set) var isExporting = false
+    @Published private(set) var exportProgress: Double = 0
     @Published private(set) var customFrame: DeviceShellRenderer.CustomDeviceFrame?
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell
@@ -474,6 +659,9 @@ final class ShellStudioViewModel: ObservableObject {
         // 默认机型也记一条，首次打开历史记录不会是空的。
         recordShellUse(shell)
     }
+
+    var previewImage: UIImage? { mode == .screenshot ? renderedImage : videoPoster }
+    var hasSource: Bool { mode == .screenshot ? sourceImage != nil : sourceVideoURL != nil }
 
     func recordShellUse(_ shell: DeviceShell) {
         var names = [shell.resourceName]
@@ -503,6 +691,25 @@ final class ShellStudioViewModel: ObservableObject {
         let imageWidth: Int
         let imageHeight: Int
     }
+
+    // MARK: - Mode switching
+
+    func resetForModeSwitch() {
+        clearSelection()
+    }
+
+    func shellDidChange(_ shell: DeviceShell) {
+        recordShellUse(shell)
+        if mode == .screenshot {
+            requestRender()
+        } else {
+            // 换了机壳，旧成片与旧首帧海报都失效。
+            exportedVideoURL = nil
+            Task { await makePoster() }
+        }
+    }
+
+    // MARK: - Screenshot input
 
     func loadPickedItem() {
         let item = pickerItem
@@ -578,6 +785,130 @@ final class ShellStudioViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Video input
+
+    func loadPickedVideo() {
+        let item = videoPickerItem
+        Task { @MainActor [weak self] in
+            await self?.consumePickedVideo(item)
+        }
+    }
+
+    private func consumePickedVideo(_ item: PhotosPickerItem?) async {
+        guard let item else {
+            resetVideoState()
+            return
+        }
+        isLoading = true
+        do {
+            guard let movie = try await item.loadTransferable(type: ShellVideoTransferable.self) else {
+                isLoading = false
+                showToast("无法读取所选录屏", isError: true)
+                return
+            }
+            sourceVideoURL = movie.url
+            isLoading = false
+            await loadVideoMetadata()
+            await makePoster()
+            showToast("已载入录屏，选好机壳后点「生成带壳视频」")
+        } catch {
+            isLoading = false
+            showToast("读取录屏失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func loadVideoMetadata() async {
+        guard let url = sourceVideoURL else { return }
+        let seconds = await Task.detached(priority: .utility) { () -> Double? in
+            let asset = AVURLAsset(url: url)
+            guard let time = try? await asset.load(.duration) else { return nil }
+            let value = time.seconds
+            return value.isFinite && value > 0 ? value : nil
+        }.value
+        guard let seconds else { videoDuration = nil; return }
+        videoDuration = seconds >= 60
+            ? String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+            : String(format: "%.1f 秒", seconds)
+    }
+
+    /// 生成录屏首帧的带壳海报，复用静态截图那条已验证的绘制链路。
+    private func makePoster() async {
+        guard let url = sourceVideoURL else { videoPoster = nil; return }
+        let shell = shell, custom = customFrame
+        let first = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1080, height: 1920)
+            return try? generator.copyCGImage(at: CMTime(value: 1, timescale: 30), actualTime: nil)
+        }.value
+        guard let first else { videoPoster = nil; return }
+        let poster = await Task.detached(priority: .userInitiated) {
+            DeviceShellRenderer.render(screenshot: first,
+                                       options: DeviceShellRenderer.Options(shell: shell,
+                                                                            fitMode: .oneScreen,
+                                                                            customFrame: custom))
+        }.value
+        videoPoster = poster.map(UIImage.init(cgImage:))
+    }
+
+    /// 逐帧合成并导出带壳 MP4；主线程只负责发任务、更新进度、收结果。
+    func exportVideo() async {
+        guard let url = sourceVideoURL, !isExporting else { return }
+        isExporting = true
+        exportProgress = 0
+        let shell = shell, custom = customFrame
+        let sheet = await Task.detached(priority: .userInitiated) {
+            DeviceShellRenderer.makeVideoFrameSheet(shell: shell, customFrame: custom)
+        }.value
+        guard let sheet else {
+            isExporting = false
+            showToast("无法读取所选机壳素材", isError: true)
+            return
+        }
+        let assets = ShellVideoExporter.makeAssets(sheet: sheet)
+        do {
+            let output = try await ShellVideoExporter.export(sourceURL: url, assets: assets) { [weak self] progress in
+                Task { @MainActor in self?.exportProgress = progress }
+            }
+            exportedVideoURL = output
+            isExporting = false
+            exportProgress = 1
+            showToast("带壳视频已生成")
+        } catch {
+            isExporting = false
+            showToast("生成失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func saveVideo() async {
+        guard let url = exportedVideoURL else { return }
+        do {
+            try await PhotoSaver.saveVideo(at: url)
+            showToast("已保存到相册")
+        } catch {
+            showToast("保存失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func prepareVideoShare() {
+        guard let url = exportedVideoURL else { return }
+        shareURL = url
+        isShowingShare = true
+    }
+
+    private func resetVideoState() {
+        sourceVideoURL = nil
+        videoPoster = nil
+        videoDuration = nil
+        exportedVideoURL = nil
+        isLoading = false
+        isExporting = false
+        exportProgress = 0
+    }
+
+    // MARK: - Custom frame
+
     /// 从文件 App 导入带透明屏幕挖空区的机壳 PNG（相册选图会丢失 alpha 通道，所以走 fileImporter）。
     func importCustomFrame(from url: URL) {
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -594,7 +925,7 @@ final class ShellStudioViewModel: ObservableObject {
                 }
                 self.customFrame = frame
                 self.showToast("已载入自定义机壳")
-                self.requestRender()
+                self.frameDidChange()
             }
         }
     }
@@ -606,18 +937,31 @@ final class ShellStudioViewModel: ObservableObject {
     func clearCustomFrame() {
         customFrame = nil
         showToast("已恢复内置机壳")
-        requestRender()
+        frameDidChange()
     }
 
-    /// 清空当前所选图片与渲染结果；不必再挑一张别的图来顶掉旧的。
+    private func frameDidChange() {
+        if mode == .screenshot {
+            requestRender()
+        } else {
+            exportedVideoURL = nil
+            Task { await makePoster() }
+        }
+    }
+
+    // MARK: - Cleanup / output
+
+    /// 清空当前所选素材与全部结果；不必再挑一张别的图来顶掉旧的。
     func clearSelection() {
         pickerItem = nil
+        videoPickerItem = nil
         sourceImage = nil
         renderedImage = nil
         isLoading = false
         isRendering = false
         lastRenderKey = nil
         renderGeneration &+= 1
+        resetVideoState()
         shareURL = nil
         isShowingShare = false
     }

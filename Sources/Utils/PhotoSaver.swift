@@ -102,6 +102,22 @@ enum PhotoSaver {
         try await performSave(data)
     }
 
+    /// 录屏加壳：把导出的带壳 MP4 保存到相册。
+    /// 只需 addOnly 权限；音轨由 AVAssetExportSession 一并保留。
+    static func saveVideo(at url: URL) async throws {
+        let status = await requestAddOnlyAuthorization()
+        guard status == .authorized || status == .limited else {
+            throw PhotoSaverError.authorizationDenied
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            } completionHandler: { success, error in
+                resumeSaveContinuation(continuation, success: success, error: error)
+            }
+        }
+    }
+
     // MARK: - Delete originals
 
     /// Requests that iOS move the specified photo assets to "Recently Deleted".

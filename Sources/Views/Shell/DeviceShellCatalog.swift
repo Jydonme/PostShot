@@ -357,6 +357,104 @@ enum DeviceShellCatalog {
         ]),
     ]
 
+    // MARK: - 分级目录（选壳页用）
+
+    /// 一个「代」：同一批发售的机型 + 它们的全部官方配色。
+    struct DeviceShellGeneration: Identifiable {
+        var id: String { title }
+        let title: String
+        let devices: [DeviceShell]
+    }
+
+    /// 选壳页顶层大类：iPhone / iPad。
+    struct DeviceShellCategory: Identifiable {
+        enum Kind: String, CaseIterable, Identifiable {
+            case iPhone = "iPhone"
+            case iPad = "iPad"
+            var id: String { rawValue }
+            var symbolName: String { self == .iPhone ? "iphone" : "ipad" }
+        }
+
+        var id: String { kind.rawValue }
+        let kind: Kind
+        let generations: [DeviceShellGeneration]
+        var title: String { kind.rawValue }
+    }
+
+    /// iPhone 代际：按发布年份由新到旧。同年发布的两条产品线合并为一代
+    /// （iPhone 17 系列与 iPhone Air 同为 2025 年秋季）。
+    /// 用展示名前缀匹配，避免动到 groups / screenRects 的原始条目顺序。
+    private static let iPhoneGenerationSpecs: [(String, [String])] = [
+        ("iPhone 18 系列", ["iPhone 18 "]),
+        ("iPhone 17 系列 · iPhone Air", ["iPhone 17 ", "iPhone Air "]),
+        ("iPhone 16 系列", ["iPhone 16 "]),
+        ("iPhone 15 系列", ["iPhone 15 "]),
+        ("iPhone 14 系列", ["iPhone 14 "]),
+        ("iPhone 13 系列", ["iPhone 13 "]),
+        ("iPhone 12 系列", ["iPhone 12 "]),
+        ("iPhone 11 系列", ["iPhone 11 "]),
+        ("iPhone X / XS / XR", ["iPhone X ", "iPhone XS", "iPhone XR"]),
+        ("iPhone 8 / 7 / 6s / SE", ["iPhone 8 ", "iPhone 7 ", "iPhone 6s", "iPhone SE"]),
+        ("iPhone 5c / 5s", ["iPhone 5c", "iPhone 5s"]),
+        ("iPhone Duo（概念机型）", ["iPhone Duo"]),
+    ]
+
+    /// iPad 代际：先按产品线（Pro → Air → iPad → mini），产品线内按发布顺序由新到旧。
+    /// 用 resourceName 子串精确匹配，覆盖面已按 67 款内置素材逐一核对。
+    private static let iPadGenerationSpecs: [(String, [String])] = [
+        ("iPad Pro · M5", ["ipadpro13inchm5", "ipadpro11inchm5"]),
+        ("iPad Pro · M4", ["ipadpro11inchm4", "ipadpro13inchm4"]),
+        ("iPad Pro 11 英寸（第 3 代）", ["ipadpro11inch3rdgeneration"]),
+        ("iPad Pro 12.9 英寸（第 4 代）", ["ipadpro129inch4thgeneration"]),
+        ("iPad Pro 12.9 英寸（第 3 代）/ 11 英寸", ["ipadpro129inch3rdgeneration", "ipadpro11inchsilver", "ipadpro11inchspacegray"]),
+        ("iPad Pro 12.9 英寸（第 2 代）/ 10.5 英寸", ["ipadprogold", "ipadprosilver", "ipadprospacegray", "ipadpro105inch"]),
+        ("iPad Air · M4", ["ipadair11inchm4", "ipadair13inchm4"]),
+        ("iPad Air · M2", ["ipadair11inchm2", "ipadair13inchm2"]),
+        ("iPad Air（第 5 代）", ["ipadair5thgeneration"]),
+        ("iPad Air（第 4 代）", ["ipadair2020"]),
+        ("iPad Air（第 3 代）", ["ipadair2019"]),
+        ("iPad Air 2", ["ipadair2"]),
+        ("iPad（第 10 代）", ["ipad10thgeneration"]),
+        ("iPad（第 7 代）", ["ipad102"]),
+        ("iPad mini · A20 Pro", ["ipadminia20pro"]),
+        ("iPad mini · A17 Pro", ["ipadminia17pro"]),
+        ("iPad mini（第 6 代）", ["ipadmini6thgeneration"]),
+        ("iPad mini（第 5 代）", ["ipadmini2019"]),
+        ("iPad mini 4", ["ipadmini4"]),
+    ]
+
+    /// 分级目录。规则未覆盖的条目统一落到「其他机型」，保证 255 款一款不丢、一款不重。
+    static let categories: [DeviceShellCategory] = {
+        let allDevices = groups.flatMap(\.devices)
+        // 两大类先分流，避免 iPad 规则误吃到 iPhone 条目（反之亦然）。
+        let phonePool = allDevices.filter { $0.family != .pad }
+        let padPool = allDevices.filter { $0.family == .pad }
+        func build(_ specs: [(String, [String])], from pool: [DeviceShell],
+                   matches: (DeviceShell, String) -> Bool) -> [DeviceShellGeneration] {
+            var used = Set<String>()
+            var result: [DeviceShellGeneration] = []
+            for (title, keys) in specs {
+                let devices = pool.filter { device in
+                    !used.contains(device.resourceName) && keys.contains { matches(device, $0) }
+                }
+                guard !devices.isEmpty else { continue }
+                used.formUnion(devices.map(\.resourceName))
+                result.append(DeviceShellGeneration(title: title, devices: devices))
+            }
+            let rest = pool.filter { !used.contains($0.resourceName) }
+            if !rest.isEmpty {
+                result.append(DeviceShellGeneration(title: "其他机型", devices: rest))
+            }
+            return result
+        }
+        return [
+            DeviceShellCategory(kind: .iPhone,
+                                generations: build(iPhoneGenerationSpecs, from: phonePool) { $0.name.hasPrefix($1) }),
+            DeviceShellCategory(kind: .iPad,
+                                generations: build(iPadGenerationSpecs, from: padPool) { $0.resourceName.contains($1) }),
+        ]
+    }()
+
     static let all: [DeviceShell] = groups.flatMap(\.devices)
 
     static let defaultShell: DeviceShell = groups[0].devices[0]

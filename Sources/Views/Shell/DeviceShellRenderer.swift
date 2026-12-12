@@ -116,6 +116,76 @@ enum DeviceShellRenderer {
         return CustomDeviceFrame(image: image, screenRect: hole)
     }
 
+    // MARK: - 录屏加壳用资源（只生成一次，逐帧复用）
+
+    /// 视频合成需要一张固定尺寸的机壳位图和一张同尺寸的「挖空区遮罩」，
+    /// 每帧只替换屏幕区内容，因此不能走 render()（它按截图宽度动态缩放画布）。
+    struct VideoFrameSheet {
+        /// 缩放后的机壳 PNG（挖空区透明、机身不透明）
+        let shell: CGImage
+        /// RGB 恒 0、alpha = 挖空区保留系数的遮罩（挖空区内 255，机壳实体/机身外 0）
+        let mask: CGImage
+        /// 输出画布尺寸（偶数，H.264 要求）
+        let size: CGSize
+        /// 屏幕挖空区，左上原点、画布像素坐标
+        let screenRect: CGRect
+    }
+
+    /// 后台：按目标宽度把内置/自定义机壳缩放成视频画布，并派生挖空区遮罩。
+    /// 遮罩沿用 makeCoverage 的边界 flood fill，保证机身外四角不被误当作屏幕区。
+    static func makeVideoFrameSheet(shell: DeviceShell,
+                                    customFrame: CustomDeviceFrame?,
+                                    targetWidth: CGFloat = 1080) -> VideoFrameSheet? {
+        let base: FrameSheet
+        if let custom = customFrame {
+            base = FrameSheet(image: custom.image, screenRect: custom.screenRect)
+        } else if let builtIn = loadBuiltInFrame(resourceName: shell.resourceName) {
+            base = builtIn
+        } else {
+            return nil
+        }
+        let sw = CGFloat(base.image.width), sh = CGFloat(base.image.height)
+        let k = min(1, targetWidth / sw)
+        var width = Int((sw * k).rounded()), height = Int((sh * k).rounded())
+        width -= width % 2
+        height -= height % 2
+        guard width > 16, height > 16 else { return nil }
+        guard let ctx = CGContext(data: nil, width: width, height: height,
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        // 与 render() 同一套 identity-CTM 绘制路径：整张机壳铺满画布，方向不再二次换算。
+        ctx.draw(base.image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        guard let shellImage = ctx.makeImage() else { return nil }
+        let coverage = makeCoverage(from: ctx, width: width, height: height)
+        guard coverage.count >= width * height,
+              let maskCtx = CGContext(data: nil, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let maskData = maskCtx.data else { return nil }
+        let pixels = maskData.assumingMemoryBound(to: UInt8.self)
+        let bpr = maskCtx.bytesPerRow
+        // coverage 的行序与 CGContext(data:) 的左下第一行一致，直接写入 maskCtx.data 即天然对齐。
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = y * bpr + x * 4
+                pixels[i] = 0
+                pixels[i + 1] = 0
+                pixels[i + 2] = 0
+                pixels[i + 3] = coverage[y * width + x]
+            }
+        }
+        guard let maskImage = maskCtx.makeImage() else { return nil }
+        let kx = CGFloat(width) / sw, ky = CGFloat(height) / sh
+        let rect = CGRect(x: base.screenRect.minX * kx, y: base.screenRect.minY * ky,
+                          width: base.screenRect.width * kx,
+                          height: base.screenRect.height * ky)
+        return VideoFrameSheet(shell: shellImage, mask: maskImage,
+                               size: CGSize(width: width, height: height), screenRect: rect)
+    }
+
     /// 后台：合成。返回**带 alpha 通道**的 CGImage，机壳轮廓之外全透明。
     /// ImageExporter 的 PNG 分支与 PhotoSaver 都走 `UIImage.pngData()`，会原样保留透明度。
     static func render(screenshot: CGImage, options: Options) -> CGImage? {
