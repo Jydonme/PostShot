@@ -262,7 +262,7 @@ private struct LicenseDetailView: View {
     var body: some View {
         ScrollView {
             Text("""
-            PostShot 驿站截图
+            PostShot
             Copyright © 2026 PostShot contributors
 
             This program is free software: you can redistribute it and/or modify \
