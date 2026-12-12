@@ -271,7 +271,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v10：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），屏幕区采用素材源 offsets.json 与 iPhoneMirror 机型元数据给出的精确坐标，合成流程与开源 frameme 同构。输出为**透明底 PNG**（机壳轮廓之外全透明）。本版不再用图像遮罩裁剪，改为把截图完整画入后按机壳 alpha 逐像素让位：屏幕挖空区内完整显示、四角圆角与灵动岛按真机壳精确融合，机壳外不溢出。「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v11：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源，覆盖 iPhone 5c 至 iPhone 17 Pro Max 及多代 iPad），机型名保留原型号、颜色改中文显示；屏幕区与机型几何采用素材源 offsets.json 与 iPhoneMirror 机型元数据给出的权威坐标。输出为**透明底 PNG**（机壳轮廓之外全透明）。本版把截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景，四角不再溢出直角方块，灵动岛与圆角按真机壳精确融合。「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -375,7 +375,7 @@ private struct DeviceShellPickerSheet: View {
                     }
                 }
             }
-            .searchable(text: $query, prompt: "搜索机型，如 iPhone 15 / iPad Pro")
+            .searchable(text: $query, prompt: "搜索机型，如 iPhone 14 / iPad Pro")
             .navigationTitle("设备外壳")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

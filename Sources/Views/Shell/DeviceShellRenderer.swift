@@ -308,6 +308,12 @@ enum DeviceShellRenderer {
     /// 行序**保持 `CGContext(data:)` 的左下第一行**，与主画布 `ctx.data` 完全一致，
     /// 不做任何翻转、不构造 CGImage mask —— v9 的 `makeScreenMask` 正是栽在
     /// mask 的 sample 语义与 rect 映射方向上。这里只做同序像素数组的搬运。
+    ///
+    /// v11 关键修复：机壳 PNG 的「屏幕挖空区」与「机身外四角透明背景」alpha 都是 0，
+    /// 光靠 `255 - alpha` 无法区分，四角会溢出直角截图方块（用户 #16 实测）。
+    /// 屏幕挖空区被边框**包围**、不与图像边界连通；机身外透明区则与边界连通。
+    /// 因此从四条边界做一次 flood fill，把与边界连通的透明区全部置 0。
+    /// 该区域只占几万像素，栈内存可忽略；灵动岛是被挖空区包围的不透明孤岛，不受影响。
     private static func makeCoverage(from ctx: CGContext, width: Int, height: Int) -> [UInt8] {
         guard let base = ctx.data else { return [] }
         let pixels = base.assumingMemoryBound(to: UInt8.self)
@@ -317,6 +323,23 @@ enum DeviceShellRenderer {
             for x in 0..<width {
                 out[y * width + x] = 255 &- pixels[y * bpr + x * 4 + 3]
             }
+        }
+        // out[i] >= 231 ⇔ 机壳 alpha <= 24（近纯透明）；置 0 同时充当 visited 标记。
+        var stack: [Int] = []
+        stack.reserveCapacity(min(width * height, 1 << 18))
+        func pushIfClear(_ x: Int, _ y: Int) {
+            guard x >= 0, x < width, y >= 0, y < height else { return }
+            let i = y * width + x
+            if out[i] >= 231 { out[i] = 0; stack.append(i) }
+        }
+        for x in 0..<width { pushIfClear(x, 0); pushIfClear(x, height - 1) }
+        for y in 0..<height { pushIfClear(0, y); pushIfClear(width - 1, y) }
+        while let i = stack.popLast() {
+            let x = i % width, y = i / width
+            if x > 0 { pushIfClear(x - 1, y) }
+            if x + 1 < width { pushIfClear(x + 1, y) }
+            if y > 0 { pushIfClear(x, y - 1) }
+            if y + 1 < height { pushIfClear(x, y + 1) }
         }
         return out
     }
