@@ -67,8 +67,13 @@ enum DeviceShellRenderer {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// 后台：按资源名加载内置真机壳 PNG，并实测其透明屏幕挖空区。
-    /// bundle 内 PNG 由 XcodeGen 从 Sources/Resources/DeviceFrames 复制到资源根。
+    /// 后台：按资源名加载内置真机壳 PNG。
+    ///
+    /// 屏幕区**优先用 `DeviceShellCatalog.screenRects` 的权威元数据**：来自素材源
+    /// `latest/offsets.json` 与 iPhoneMirror `apple-device-frames.json`（同批素材），
+    /// 与 Apple 官方屏幕分辨率一致。运行时 alpha 检测会被灵动岛/听筒干扰，把上边界
+    /// 判低约 145px，导致凭空拉伸机壳、截图下移、底部露白（v7 的「底部问题」）。
+    /// 仅当元数据缺失时才回退到检测，保证用户导入 PNG 仍可用。
     static func loadBuiltInFrame(resourceName: String) -> FrameSheet? {
         // XcodeGen 可能把资源扁平复制到 bundle 根，也可能保留目录层级，逐一兜底。
         let candidates = [
@@ -82,9 +87,20 @@ enum DeviceShellRenderer {
               let data = try? Data(contentsOf: url),
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(
-                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
-              let hole = detectScreenHole(in: image),
-              hole.width > 8, hole.height > 8 else { return nil }
+                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return nil }
+        let hole: CGRect
+        if let known = DeviceShellCatalog.screenRects[resourceName] {
+            hole = known
+        } else if let detected = detectScreenHole(in: image) {
+            hole = detected
+        } else {
+            return nil
+        }
+        guard hole.width > 8, hole.height > 8,
+              hole.minX >= 0, hole.minY >= 0,
+              hole.maxX <= CGFloat(image.width), hole.maxY <= CGFloat(image.height)
+        else { return nil }
         return FrameSheet(image: image, screenRect: hole)
     }
 
@@ -292,7 +308,10 @@ enum DeviceShellRenderer {
                 if isClear(x, y) { clear += 1 }
                 x += step
             }
-            return checked > 0 && clear * 4 >= checked * 3
+            // 阈值放到 2/3（原 3/4）：灵动岛/听筒约占屏幕宽度 30%，
+            // 原阈值会在那一行提前停止，把屏幕上边界判低约 145px。
+            // 采样范围已限定在 left...right（屏幕区内），边框不会进入统计。
+            return checked > 0 && clear * 3 >= checked * 2
         }
         while top > 0, rowClear(top - 1) { top -= 1 }
         while bottom < h - 1, rowClear(bottom + 1) { bottom += 1 }

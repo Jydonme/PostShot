@@ -97,4 +97,39 @@ enum DeviceShellCatalog {
     static let all: [DeviceShell] = groups.flatMap(\.devices)
 
     static let defaultShell: DeviceShell = groups[0].devices[0]
+
+    /// 每款内置机壳的**权威屏幕区**（左上原点，单位 = 素材 PNG 像素）。
+    ///
+    /// 不用运行时 alpha 检测：真机壳 PNG 的屏幕区上方有灵动岛/听筒等不透明装饰，
+    /// 「中心像素四向扩散 + 行采样」会在灵动岛那一行提前停下，把上边界判低约 145px、
+    /// 屏幕高度少算约 145px。后果是 `stretchAmount` 凭空多出 145px、机壳被无谓拉长、
+    /// 截图整体下移，底部露出一条白底——正是 v7 效果图的「底部问题」。
+    ///
+    /// 数据来源（两处独立交叉核对，且与 Apple 官方屏幕分辨率一致）：
+    /// - `fastlane/frameit-frames` `latest/offsets.json` 的 `offset`(`+X+Y`) 与 `width`；
+    /// - `RayrenSX/iPhoneMirror` `config/apple-device-frames.json` 的
+    ///   `screenX` / `screenY` / `screenWidth` / `screenHeight`（同一批 frameit 素材）。
+    /// height = `frameHeight - 2*screenY`，与实测透明区底边界、Apple 官方分辨率吻合
+    /// （例：17 Pro Max 3000-2*66=2868 = 1320×2868；iPhone 17 2760-2*69=2622）。
+    static let screenRects: [String: CGRect] = [
+        "frame_iphone17_black":         CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone17_sage":          CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone17_mistblue":      CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone17pro_orange":     CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone17pro_blue":       CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone17promax_silver":  CGRect(x: 75,  y: 66,  width: 1320, height: 2868),
+        "frame_iphone16_black":         CGRect(x: 90,  y: 90,  width: 1179, height: 2556),
+        "frame_iphone16pro_natural":    CGRect(x: 72,  y: 69,  width: 1206, height: 2622),
+        "frame_iphone16promax_desert":  CGRect(x: 75,  y: 66,  width: 1320, height: 2868),
+        "frame_duo_inner_night":        CGRect(x: 120, y: 120, width: 2007, height: 2853),
+        "frame_duo_inner_white":        CGRect(x: 120, y: 120, width: 2007, height: 2853),
+        "frame_duo_outer_night":        CGRect(x: 88,  y: 80,  width: 1398, height: 2034),
+        "frame_duo_outer_white":        CGRect(x: 88,  y: 80,  width: 1398, height: 2034),
+        "frame_ipadpro_m5_silver":      CGRect(x: 118, y: 124, width: 2064, height: 2752),
+        "frame_ipadpro_m5_black":       CGRect(x: 118, y: 124, width: 2064, height: 2752),
+        "frame_ipadair_skyblue":        CGRect(x: 110, y: 114, width: 1640, height: 2360),
+        "frame_ipadmini_spacegray":     CGRect(x: 96,  y: 279, width: 1536, height: 2048),
+        "frame_iphonex_spacegray":      CGRect(x: 85,  y: 77,  width: 1125, height: 2436),
+        "frame_iphonese_black":         CGRect(x: 61,  y: 219, width: 750,  height: 1334),
+    ]
 }

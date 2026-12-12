@@ -271,7 +271,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v7：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），自动识别透明屏幕挖空区并匹配机型；截图贴进挖空区后叠上机壳，输出紧贴机身的纯白底图，不加装饰背景。合成流程改为与开源 frameme 同构：默认 CG 坐标系、截图与机壳走同一条绘制路径，不再做多余的坐标系翻转；「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览改为纯 SwiftUI 缩放，不再卡死或切换深色模式。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v8：内置 19 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源），屏幕区改用素材源 offsets.json 与 iPhoneMirror 机型元数据给出的精确坐标，与 Apple 官方屏幕分辨率一致，不再靠运行时识别透明区（会被灵动岛干扰、把上边界判低约 145px 并造成底部露白）；合成流程与开源 frameme 同构，截图与机壳走同一条绘制路径。「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
