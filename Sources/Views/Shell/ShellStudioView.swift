@@ -4,6 +4,20 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 机壳配色实心圆：色值从对应机壳 PNG 的边框像素采样，与真机壳颜色一致。
+private struct ShellSwatch: View {
+    let shell: DeviceShell
+
+    var body: some View {
+        Circle()
+            .fill(Color(red: Double((shell.swatchRGB >> 16) & 0xff) / 255,
+                        green: Double((shell.swatchRGB >> 8) & 0xff) / 255,
+                        blue: Double(shell.swatchRGB & 0xff) / 255))
+            .frame(width: 14, height: 14)
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
+    }
+}
+
 /// 「截图加壳」tab：从相册选一张截图，套上可选的设备外壳后预览、保存或分享。
 struct ShellStudioView: View {
     @StateObject private var vm = ShellStudioViewModel()
@@ -92,7 +106,7 @@ struct ShellStudioView: View {
                 vm.recordShellUse(newValue)
                 vm.requestRender()
             }
-            .onChange(of: vm.fitMode) { _ in vm.requestRender() }
+            // v12：截图适配固定为「只取一屏」，不再暴露切换入口。
         }
     }
 
@@ -195,6 +209,7 @@ struct ShellStudioView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 8)
+                        ShellSwatch(shell: vm.shell)
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                     }
                     .padding(12)
@@ -228,15 +243,6 @@ struct ShellStudioView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("截图适配")
-                Picker("截图适配", selection: $vm.fitMode) {
-                    ForEach(DeviceShellRenderer.FitMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
         }
         .padding(16)
         .appleCard()
@@ -271,7 +277,7 @@ struct ShellStudioView: View {
     private var noteCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("关于外壳").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("机壳引擎 v11：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源，覆盖 iPhone 5c 至 iPhone 17 Pro Max 及多代 iPad），机型名保留原型号、颜色改中文显示；屏幕区与机型几何采用素材源 offsets.json 与 iPhoneMirror 机型元数据给出的权威坐标。输出为**透明底 PNG**（机壳轮廓之外全透明）。本版把截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景，四角不再溢出直角方块，灵动岛与圆角按真机壳精确融合。「长图完整」让外框随图片比例变长，「只取一屏」用标准比例机壳居中铺满。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
+            Text("机壳引擎 v12：内置 \(DeviceShellCatalog.all.count) 款真实机壳 PNG（源自 fastlane/frameit-frames 的公开机壳资源，覆盖 iPhone 5c 至 iPhone 17 Pro Max 及多代 iPad 的官方配色）。机型与颜色名采用 Apple 中国大陆官网发布时的官方中文命名，颜色后附实心圆色点（色值取自对应机壳 PNG 的边框像素）；屏幕区几何用 iPhoneMirror 机型元数据与素材像素实测双重核对。输出为**透明底 PNG**（机壳轮廓之外全透明）。截图完整画入后按机壳 alpha 逐像素让位，并从图像边界 flood fill 清除机身外四角透明背景，四角不再溢出直角方块，灵动岛与圆角按真机壳精确融合。本版移除「长图完整」，机壳始终保持标准比例，截图居中缩放铺满一屏。全屏预览为纯 SwiftUI 缩放。解码与合成均在后台完成，全部处理在本机进行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -307,6 +313,7 @@ private struct RecentShellsSheet: View {
                                         .foregroundStyle(.secondary)
                                         .frame(width: 24)
                                     Text(shell.name).foregroundStyle(.primary)
+                                    ShellSwatch(shell: shell)
                                     Spacer()
                                     if vm.shell == shell {
                                         Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
@@ -362,8 +369,9 @@ private struct DeviceShellPickerSheet: View {
                                     selection = device
                                     dismiss()
                                 } label: {
-                                    HStack {
+                                    HStack(spacing: 8) {
                                         Text(device.name).foregroundStyle(.primary)
+                                        ShellSwatch(shell: device)
                                         Spacer()
                                         if selection == device {
                                             Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
@@ -451,7 +459,8 @@ final class ShellStudioViewModel: ObservableObject {
     @Published private(set) var customFrame: DeviceShellRenderer.CustomDeviceFrame?
 
     @Published var shell: DeviceShell = DeviceShellCatalog.defaultShell
-    @Published var fitMode: DeviceShellRenderer.FitMode = .stretch
+    /// v12：截图适配固定「只取一屏」，不再提供「长图完整」拉伸选项。
+    let fitMode: DeviceShellRenderer.FitMode = .oneScreen
 
     /// 最近使用的机壳（最多 6 个），与工具栏「历史记录」入口一一对应。
     @Published private(set) var recentShells: [DeviceShell] = []

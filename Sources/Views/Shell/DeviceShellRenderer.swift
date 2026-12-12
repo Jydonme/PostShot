@@ -6,12 +6,12 @@ import UIKit
 
 /// 把截图合成进**真实机壳位图**。
 ///
-/// 参考 Enlay（框住了）的思路：内置拟真机壳资源、自动匹配机型、外框随截图比例
-/// 变长变短、纯白/透明底不加装饰背景。资源来自 fastlane/frameit-frames 的
-/// `latest` 目录（Meta device frameset，fastlane 公开托管），PNG 带透明屏幕挖空区。
+/// 参考 Enlay（框住了）的思路：内置拟真机壳资源、自动匹配机型、透明底不加装饰背景。
+/// 资源来自 fastlane/frameit-frames 的 `latest` 目录（Meta device frameset，fastlane
+/// 公开托管），PNG 带透明屏幕挖空区。v12 起机壳始终保持标准比例，不再随截图拉长。
 ///
 /// 流程：透明底 → 截图完整画入屏幕区 → 按机壳 alpha **逐像素让位**（只在屏幕挖空区内保留、
-/// 边缘渐隐）→ 三段式纵向拉伸机壳叠在最上层。机壳之外保持全透明，导出 PNG 时保留 alpha。
+/// 边缘渐隐）→ 等比缩放机壳叠在最上层。机壳之外保持全透明，导出 PNG 时保留 alpha。
 ///
 /// 本文件全部是纯 CoreGraphics 函数，不接触 UIKit 绘制 API
 /// （UIGraphicsImageRenderer / UIImage.draw / resizableImage 在后台任务会拖死主线程），
@@ -19,13 +19,12 @@ import UIKit
 enum DeviceShellRenderer {
 
     enum FitMode: String, CaseIterable, Identifiable {
-        /// 长截图完整保留，机壳中段纵向拉伸，上下边框与灵动岛保持原样。
-        case stretch
-        /// 只取一屏，使用标准比例机壳（截图居中缩放裁切）。
+        /// 只取一屏：使用标准比例机壳，截图居中缩放铺满（aspect fill）。
+        /// v12 起移除「长图完整」——纵向拉伸机壳会让边框与机身比例失真，不再提供该选项。
         case oneScreen
 
         var id: String { rawValue }
-        var title: String { self == .stretch ? "长图完整" : "只取一屏" }
+        var title: String { "只取一屏" }
     }
 
     struct Options {
@@ -139,8 +138,9 @@ enum DeviceShellRenderer {
         // 2) 统一尺寸推导：把机壳按「挖空区宽度 = 截图宽度」缩放
         let k = imgW / hole.width
         let holeScreenH = hole.height * k
-        let targetScreenH = options.fitMode == .stretch ? max(imgH, holeScreenH) : holeScreenH
-        let stretchAmount = max(0, targetScreenH - holeScreenH)
+        // v12：只保留标准比例机壳，机壳中段不再随截图高度纵向拉伸。
+        let targetScreenH = holeScreenH
+        let stretchAmount: CGFloat = 0
         let frameW = CGFloat(sheet.image.width) * k
         let frameH = CGFloat(sheet.image.height) * k + stretchAmount
         let padding = max(frameW, frameH) * 0.012
@@ -185,25 +185,16 @@ enum DeviceShellRenderer {
         // v9 曾用 ctx.clip(to:mask:) + CGImage(maskWidth:) 做裁剪，装机后屏幕内容几乎全被裁掉，
         // 只剩机壳细轮廓与底部一小条颜色 —— 该 API 的 sample 语义（值大=可绘制还是被裁掉）
         // 与 rect 映射方向不能靠推理定死。v10 改用**确定性的像素级让位**，不依赖任何 mask API。
-        if options.fitMode == .oneScreen {
-            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
-            ctx.fill(flipped(screenRect))
-            // 居中缩放铺满（aspect fill），修掉旧版「1:1 不缩放导致留白/错位」。
-            let scale = max(screenRect.width / imgW, screenRect.height / imgH)
-            let w = imgW * scale, h = imgH * scale
-            let r = CGRect(x: screenRect.midX - w / 2,
-                           y: screenRect.midY - h / 2,
-                           width: w, height: h)
-            ctx.draw(screenshot, in: flipped(r))
-        } else {
-            // stretch：screenRect.width 已等于 imgW，按宽度等比绘制，绝不纵向拉伸。
-            // targetScreenH = max(imgH, holeScreenH)：当截图比标准屏幕区矮时，
-            // 下方由透明底承接留白，而不是把整张图拉长造成文字挤压变形。
-            let scale = screenRect.width / imgW
-            let r = CGRect(x: screenRect.minX, y: screenRect.minY,
-                           width: screenRect.width, height: imgH * scale)
-            ctx.draw(screenshot, in: flipped(r))
-        }
+        // 屏幕区先铺黑底，避免截图比例不同时露出透明缝；随后居中缩放铺满（aspect fill），
+        // 修掉旧版「1:1 不缩放导致留白/错位」。最终只有屏幕挖空区内的像素会被保留。
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fill(flipped(screenRect))
+        let scale = max(screenRect.width / imgW, screenRect.height / imgH)
+        let w = imgW * scale, h = imgH * scale
+        let r = CGRect(x: screenRect.midX - w / 2,
+                       y: screenRect.midY - h / 2,
+                       width: w, height: h)
+        ctx.draw(screenshot, in: flipped(r))
         applyFrameCoverage(to: ctx, canvas: canvas, padding: padding,
                            screenClip: flipped(screenRect),
                            frameSize: (stretched.frame.width, stretched.frame.height),
