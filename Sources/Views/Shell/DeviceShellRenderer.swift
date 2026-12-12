@@ -10,9 +10,8 @@ import UIKit
 /// 变长变短、纯白/透明底不加装饰背景。资源来自 fastlane/frameit-frames 的
 /// `latest` 目录（Meta device frameset，fastlane 公开托管），PNG 带透明屏幕挖空区。
 ///
-/// 流程：透明底 → 截图按**机壳自身的 alpha 挖空区**精确裁剪贴入 → 三段式纵向拉伸机壳
-/// 叠在最上层，机壳自带的灵动岛/听筒/边框高光会自然盖在截图上。机壳之外保持全透明，
-/// 导出 PNG 时保留 alpha。内置机壳与用户导入的 PNG 走同一条尺寸推导路径。
+/// 流程：透明底 → 截图完整画入屏幕区 → 按机壳 alpha **逐像素让位**（只在屏幕挖空区内保留、
+/// 边缘渐隐）→ 三段式纵向拉伸机壳叠在最上层。机壳之外保持全透明，导出 PNG 时保留 alpha。
 ///
 /// 本文件全部是纯 CoreGraphics 函数，不接触 UIKit 绘制 API
 /// （UIGraphicsImageRenderer / UIImage.draw / resizableImage 在后台任务会拖死主线程），
@@ -160,7 +159,7 @@ enum DeviceShellRenderer {
 
         // 3) 与 joshluongo/frameme 的 CompositeImage.create 同构：
         //    `CGContext(data:)` 用**默认（identity）CTM**，不做 translate/scale 翻转，
-        //    透明底 → 截图（按机壳 alpha 遮罩裁剪）→ 机壳整图，最后 makeImage()。frameme 是已验证可用的带壳截图实现，
+        //    透明底 → 截图完整画入 → 按机壳 alpha 让位 → 机壳整图，最后 makeImage()。frameme 是已验证可用的带壳截图实现，
         //    它从不翻转 CTM；我们此前多翻了一次，又在 detectScreenHole 里翻回左上原点，
         //    两套坐标系反复换算，正是「机壳正立、屏幕内容倒置」反复修不好的根源。
         //    所有逻辑坐标仍是左上原点，只在绘制前统一换算成左下原点。
@@ -178,18 +177,14 @@ enum DeviceShellRenderer {
         //   ① 机壳四角之外变成白方块/白背景；
         //   ② 机壳 PNG 的透明像素被 source-over 合成到白底，圆角边缘发白、无法融合。
 
-        // 先生成拉伸机壳及其屏幕挖空区遮罩，两者来自同一份像素，天然对齐。
+        // 先生成拉伸机壳及其「截图保留系数」缓冲，两者来自同一份像素，天然对齐。
         guard let stretched = makeStretchedFrame(sheet: sheet, k: k,
                                                  stretchAmount: stretchAmount, hole: hole)
         else { return nil }
 
-        ctx.saveGState()
-        // clip(to:mask:) 把 mask 按与 draw(_:in:) 相同的方式映射到 rect，
-        // 因此传同一个 flipped(deviceRect)，mask 每行与机壳每行一一对应。
-        // 遮罩 = 255 - 机壳 alpha：挖空区可绘制，机壳实体/灵动岛不可绘制。
-        if let mask = stretched.mask {
-            ctx.clip(to: flipped(deviceRect), mask: mask)
-        }
+        // v9 曾用 ctx.clip(to:mask:) + CGImage(maskWidth:) 做裁剪，装机后屏幕内容几乎全被裁掉，
+        // 只剩机壳细轮廓与底部一小条颜色 —— 该 API 的 sample 语义（值大=可绘制还是被裁掉）
+        // 与 rect 映射方向不能靠推理定死。v10 改用**确定性的像素级让位**，不依赖任何 mask API。
         if options.fitMode == .oneScreen {
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
             ctx.fill(flipped(screenRect))
@@ -209,11 +204,54 @@ enum DeviceShellRenderer {
                            width: screenRect.width, height: imgH * scale)
             ctx.draw(screenshot, in: flipped(r))
         }
-        ctx.restoreGState()
+        applyFrameCoverage(to: ctx, canvas: canvas, padding: padding,
+                           screenClip: flipped(screenRect),
+                           frameSize: (stretched.frame.width, stretched.frame.height),
+                           coverage: stretched.coverage)
 
         // 机壳与截图走同一个 ctx.draw 路径，方向必然一致；透明画布保留机壳外的 alpha。
         ctx.draw(stretched.frame, in: flipped(deviceRect))
         return ctx.makeImage()
+    }
+
+    /// 像素级「让位」：截图只在屏幕挖空区内保留，且按机壳 alpha 渐隐；
+    /// 机壳实体（边框、灵动岛、圆角外侧）与**机身外的透明区**一律清成透明，稍后由机壳像素补上。
+    ///
+    /// 关键：`255 - 机壳 alpha` 在「屏幕挖空区」和「机身外背景」处都是 255，
+    /// 必须用 `screenClip` 把后者排除，否则截图会溢出到机壳外面形成直角大方块。
+    /// 全部用主画布 `ctx.data` 的行序（左下第一行），与 `makeCoverage` 的行序一致，无方向换算。
+    private static func applyFrameCoverage(to ctx: CGContext, canvas: CGSize,
+                                           padding: CGFloat, screenClip: CGRect,
+                                           frameSize: (width: Int, height: Int),
+                                           coverage: [UInt8]) {
+        guard !coverage.isEmpty, coverage.count >= frameSize.width * frameSize.height,
+              let base = ctx.data else { return }
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        let bpr = ctx.bytesPerRow
+        let ox = Int(padding.rounded()), oy = Int(padding.rounded())
+        let cw = Int(canvas.width), ch = Int(canvas.height)
+        for y in 0..<frameSize.height {
+            let row = oy + y
+            if row >= ch { break }
+            let insideY = CGFloat(row) >= screenClip.minY && CGFloat(row) < screenClip.maxY
+            let coverageRow = y * frameSize.width
+            for x in 0..<frameSize.width {
+                let col = ox + x
+                if col >= cw { break }
+                let inside = insideY
+                    && CGFloat(col) >= screenClip.minX && CGFloat(col) < screenClip.maxX
+                let keep = inside ? Int(coverage[coverageRow + x]) : 0
+                let i = row * bpr + col * 4
+                if keep == 0 {
+                    pixels[i] = 0; pixels[i + 1] = 0; pixels[i + 2] = 0; pixels[i + 3] = 0
+                } else if keep < 255 {
+                    pixels[i]     = UInt8(Int(pixels[i])     * keep / 255)
+                    pixels[i + 1] = UInt8(Int(pixels[i + 1]) * keep / 255)
+                    pixels[i + 2] = UInt8(Int(pixels[i + 2]) * keep / 255)
+                    pixels[i + 3] = UInt8(Int(pixels[i + 3]) * keep / 255)
+                }
+            }
+        }
     }
 
     /// 把机壳 PNG 三段式纵向拉伸成一张独立 CGImage。
@@ -222,10 +260,10 @@ enum DeviceShellRenderer {
     /// **不做任何 translate/scale**。靠 `ctx.draw(image, in: rect)` 的 rect 表达
     /// 「图像源 y(0 在图像顶部) → 目标 Y」的仿射映射：`Y = rect.maxY - y * rect.height/sh`。
     /// 三段各自解出 rect，即可得到上/下 cap 原样、中段拉伸的整张机壳。
-    /// 同时由同一份位图像素派生「屏幕挖空区」遮罩（机壳 alpha 反相），供 render 精确裁剪截图。
+    /// 同时由同一份位图像素派生「截图保留系数」缓冲（`255 - 机壳 alpha`），供 render 让位合成。
     private static func makeStretchedFrame(sheet: FrameSheet, k: CGFloat,
                                            stretchAmount: CGFloat, hole: CGRect)
-        -> (frame: CGImage, mask: CGImage?)? {
+        -> (frame: CGImage, coverage: [UInt8])? {
         let sw = CGFloat(sheet.image.width), sh = CGFloat(sheet.image.height)
         let topCap = min(sh * 0.45, hole.minY + hole.height * 0.075)
         let bottomCap = min(sh * 0.45, sh - hole.maxY + 2)
@@ -262,30 +300,25 @@ enum DeviceShellRenderer {
         drawBand(ctx, sheet.image, clip: bottomClip,
                  rect: CGRect(x: 0, y: 0, width: W, height: sh * k))
         guard let frame = ctx.makeImage() else { return nil }
-        return (frame, makeScreenMask(from: ctx, width: frameW, height: frameH))
+        return (frame, makeCoverage(from: ctx, width: frameW, height: frameH))
     }
 
-    /// 由拉伸机壳的位图像素生成 8bit 灰度遮罩：`mask = 255 - 机壳 alpha`。
-    /// 挖空区（含圆角、灵动岛挖空的补集）值大＝可绘制截图，机壳实体值 0＝不可绘制。
+    /// 生成「截图保留系数」缓冲：`255 - 机壳 alpha`（屏幕区 255、机壳实体 0、边缘渐变）。
     ///
-    /// `CGContext(data:)` 的 `data` 第一行在**左下**，而 CGImage 遮罩第一行在**顶部**，
-    /// 故按行翻转后再写入 provider，保证与 `ctx.draw(frame, in:)` 的映射完全一致。
-    private static func makeScreenMask(from ctx: CGContext, width: Int, height: Int) -> CGImage? {
-        guard let base = ctx.data else { return nil }
+    /// 行序**保持 `CGContext(data:)` 的左下第一行**，与主画布 `ctx.data` 完全一致，
+    /// 不做任何翻转、不构造 CGImage mask —— v9 的 `makeScreenMask` 正是栽在
+    /// mask 的 sample 语义与 rect 映射方向上。这里只做同序像素数组的搬运。
+    private static func makeCoverage(from ctx: CGContext, width: Int, height: Int) -> [UInt8] {
+        guard let base = ctx.data else { return [] }
         let pixels = base.assumingMemoryBound(to: UInt8.self)
         let bpr = ctx.bytesPerRow
-        var bytes = [UInt8](repeating: 0, count: width * height)
-        for row in 0..<height {
-            let srcRow = height - 1 - row
+        var out = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height {
             for x in 0..<width {
-                let alpha = pixels[srcRow * bpr + x * 4 + 3]
-                bytes[row * width + x] = 255 &- alpha
+                out[y * width + x] = 255 &- pixels[y * bpr + x * 4 + 3]
             }
         }
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(maskWidth: width, height: height,
-                       bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
-                       provider: provider, decode: nil, shouldInterpolate: false)
+        return out
     }
 
     private static func drawBand(_ ctx: CGContext, _ image: CGImage,
